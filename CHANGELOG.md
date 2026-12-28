@@ -45,6 +45,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: checksum-report tracking is capped so a peer sending reports for many distinct frames cannot grow it without bound
 - fix: adding a spectator when the highest registered handle is the maximum handle is rejected instead of overflowing into an existing handle
 - fix: input-queue delay-gap fill and queue-head arithmetic guard against overflowing at the frame limit
+- fix: increasing input delay mid-session when existing queued inputs leave no room for the delay gap drops the input instead of overflowing the circular input queue
 - fix: spectator input ingestion rejects negative frames
 - fix: rollback skips negative or too-old frames instead of hitting load_frame assertions
 - fix: sparse-saving rollback skips when the only saved state is newer than the first incorrect frame instead of panicking

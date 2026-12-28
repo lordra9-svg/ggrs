@@ -300,8 +300,11 @@ impl<T: Config> InputQueue<T> {
         // This can occur when the frame delay has been increased since the last time we shoved a frame into the system.
         // We need to replicate the last frame in the queue several times in order to fill the space left.
         // Refuse the input rather than overrunning the circular queue if the configured delay is
-        // larger than the queue itself.
-        if input_frame - expected_frame >= INPUT_QUEUE_LENGTH as i32 {
+        // larger than the queue itself or the existing inputs leave no room for the gap.
+        let gap = input_frame - expected_frame;
+        if gap >= INPUT_QUEUE_LENGTH as i32
+            || self.length.saturating_add(gap as usize) >= INPUT_QUEUE_LENGTH
+        {
             return NULL_FRAME;
         }
         while expected_frame < input_frame {
@@ -349,6 +352,34 @@ mod input_queue_tests {
         type InputPredictor = PredictRepeatLast;
         type State = Vec<u8>;
         type Address = SocketAddr;
+    }
+
+    #[test]
+    fn test_delay_increase_after_inputs_does_not_overrun_queue() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        for frame in 0..10 {
+            assert_eq!(
+                queue.add_input(PlayerInput::new(frame, TestInput { inp: frame as u8 })),
+                frame
+            );
+        }
+        queue.set_frame_delay(127);
+        assert_eq!(
+            queue.add_input(PlayerInput::new(10, TestInput { inp: 10 })),
+            NULL_FRAME
+        );
+        assert_eq!(queue.length, 10);
+    }
+
+    #[test]
+    fn test_max_delay_from_empty_queue_fits() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        queue.set_frame_delay(MAX_INPUT_DELAY);
+        assert_eq!(
+            queue.add_input(PlayerInput::new(0, TestInput { inp: 1 })),
+            MAX_INPUT_DELAY as Frame
+        );
+        assert_eq!(queue.length, INPUT_QUEUE_LENGTH);
     }
 
     #[test]
