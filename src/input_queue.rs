@@ -193,7 +193,7 @@ impl<T: Config> InputQueue<T> {
                 PlayerInput::new(frame_num, input_prediction)
             };
             // update the prediction's frame
-            self.prediction.frame += 1;
+            self.prediction.frame = self.prediction.frame.saturating_add(1);
         }
 
         // We must be predicting, so we return the prediction frame contents. We are adjusting the prediction to have the requested frame.
@@ -207,7 +207,9 @@ impl<T: Config> InputQueue<T> {
         // Verify that inputs are passed in sequentially by the user. We compare against the raw
         // user frame (before delay is applied) so that changing frame_delay mid-session does not
         // break the sequential check.
-        if self.last_user_frame != NULL_FRAME && input.frame != self.last_user_frame + 1 {
+        if self.last_user_frame != NULL_FRAME
+            && self.last_user_frame.checked_add(1) != Some(input.frame)
+        {
             // drop the input if not given sequentially
             return NULL_FRAME;
         }
@@ -255,13 +257,13 @@ impl<T: Config> InputQueue<T> {
             {
                 self.prediction.frame = NULL_FRAME;
             } else {
-                self.prediction.frame += 1;
+                self.prediction.frame = self.prediction.frame.saturating_add(1);
             }
         }
     }
 
     /// Advances the queue head to the next frame and either drops inputs or fills the queue if the input delay has changed since the last frame.
-    fn advance_queue_head(&mut self, mut input_frame: Frame) -> Frame {
+    fn advance_queue_head(&mut self, input_frame: Frame) -> Frame {
         let previous_position = Self::prev_pos(self.head);
 
         let mut expected_frame = if self.first_frame {
@@ -270,7 +272,9 @@ impl<T: Config> InputQueue<T> {
             self.inputs[previous_position].frame + 1
         };
 
-        input_frame += self.frame_delay as i32;
+        let Some(input_frame) = input_frame.checked_add(self.frame_delay as i32) else {
+            return NULL_FRAME;
+        };
         //  This can occur when the frame delay has dropped since the last time we shoved a frame into the system. In this case, there's no room on the queue. Toss it.
         if expected_frame > input_frame {
             return NULL_FRAME;
@@ -324,6 +328,23 @@ mod input_queue_tests {
         type InputPredictor = PredictRepeatLast;
         type State = Vec<u8>;
         type Address = SocketAddr;
+    }
+
+    #[test]
+    fn test_frame_limit_arithmetic_drops_inputs_instead_of_panicking() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        queue.last_user_frame = Frame::MAX;
+        assert_eq!(
+            queue.add_input(PlayerInput::new(0, TestInput { inp: 1 })),
+            NULL_FRAME
+        );
+
+        let mut queue = InputQueue::<TestConfig>::new();
+        queue.set_frame_delay(1);
+        assert_eq!(
+            queue.add_input(PlayerInput::new(Frame::MAX, TestInput { inp: 2 })),
+            NULL_FRAME
+        );
     }
 
     #[test]
