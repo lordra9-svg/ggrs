@@ -1054,10 +1054,14 @@ impl<T: Config> P2PSession<T> {
         // With sparse saving the loadable frame is the last saved frame, which
         // can be newer than a first-incorrect frame reported for an earlier
         // disconnect. There is no saved state we could correct from, so skip
-        // instead of tripping the assertion below.
+        // instead of tripping the assertion below. Likewise, inputs up to the
+        // last confirmed frame are discarded, so a peer-claimed disconnect
+        // older than that cannot be re-simulated from the input queues.
+        let oldest_with_inputs = self.sync_layer.last_confirmed_frame();
         if frame_to_load <= NULL_FRAME
             || frame_to_load >= current_frame
             || frame_to_load < oldest_loadable
+            || frame_to_load < oldest_with_inputs
             || frame_to_load > first_incorrect
         {
             debug!(
@@ -1548,6 +1552,70 @@ mod tests {
         // negative frames from a peer-claimed disconnect frame cannot be loaded
         session.adjust_gamestate(Frame::MIN + 1, 0, &mut requests);
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn disconnect_claim_older_than_confirmed_frames_is_skipped() {
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let mut players = PlayerRegistry::new();
+        players.handles.insert(0, PlayerType::Local);
+        players.handles.insert(1, PlayerType::Remote(addr));
+        let endpoint = crate::network::protocol::UdpProtocol::new(
+            vec![1],
+            addr,
+            2,
+            1,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+            60,
+            DesyncDetection::Off,
+        );
+        players.remotes.insert(addr, endpoint);
+        let mut session = P2PSession::<TestConfig>::new(
+            2,
+            8,
+            Box::new(NoopSocket),
+            players,
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        for frame in 0..10 {
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_remote_input(0, PlayerInput::new(frame, frame as u8)),
+                frame
+            );
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_remote_input(1, PlayerInput::new(frame, frame as u8)),
+                frame
+            );
+            session.local_connect_status[0].last_frame = frame;
+            session.local_connect_status[1].last_frame = frame;
+            let req = session.sync_layer.save_current_state();
+            if let GgrsRequest::SaveGameState { cell, frame } = req {
+                cell.save(frame, Some(()), None);
+            }
+            session.sync_layer.advance_frame();
+        }
+        session.sync_layer.set_last_confirmed_frame(10, false);
+
+        // A peer-claimed disconnect at frame 2 asks for a rollback to frame 3,
+        // whose inputs were already discarded when frame 10 was confirmed.
+        session.disconnect_player_at_frame(1, 2);
+        let mut requests = Vec::new();
+        session.handle_rollback_and_save(10, &mut requests);
+        assert!(!requests
+            .iter()
+            .any(|request| matches!(request, GgrsRequest::LoadGameState { .. })));
+        assert_eq!(session.sync_layer.current_frame(), 10);
     }
 
     #[test]
