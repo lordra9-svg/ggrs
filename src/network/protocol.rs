@@ -910,6 +910,17 @@ impl<T: Config> UdpProtocol<T> {
                 .retain(|&frame, _| frame >= oldest_frame_to_keep);
         }
         self.pending_checksums.insert(body.frame, body.checksum);
+
+        // A hostile peer can send reports for distinct frames in a wide
+        // interval window and grow this map without bound. Keep only the most
+        // recent frames; a legitimate peer has at most the history window in
+        // flight.
+        while self.pending_checksums.len() > MAX_CHECKSUM_HISTORY_SIZE {
+            let Some(oldest) = self.pending_checksums.keys().min().copied() else {
+                break;
+            };
+            self.pending_checksums.remove(&oldest);
+        }
     }
 
     pub(crate) fn send_checksum_report(&mut self, frame_to_send: Frame, checksum: u128) {
@@ -1025,6 +1036,18 @@ mod protocol_tests {
         }
         protocol.handle_message(&checksum_message(0, 0));
         assert!(protocol.pending_checksums.contains_key(&0));
+    }
+
+    #[test]
+    fn pending_checksums_stay_bounded() {
+        let mut protocol = running_protocol(vec![0], 1);
+        protocol.desync_detection = DesyncDetection::On { interval: u32::MAX };
+        for frame in 0..1000 {
+            protocol.handle_message(&checksum_message(frame, 0));
+        }
+        assert_eq!(protocol.pending_checksums.len(), MAX_CHECKSUM_HISTORY_SIZE);
+        assert!(protocol.pending_checksums.contains_key(&999));
+        assert!(!protocol.pending_checksums.contains_key(&0));
     }
 
     #[test]
