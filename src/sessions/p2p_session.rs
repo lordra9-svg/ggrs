@@ -1098,6 +1098,12 @@ impl<T: Config> P2PSession<T> {
         }
 
         while self.next_spectator_frame <= confirmed_frame {
+            if self.next_spectator_frame == Frame::MAX {
+                // Frame::MAX cannot be advanced past, and the late-spectator
+                // history is indexed by frame; stop instead of overflowing or
+                // growing the history without bound.
+                break;
+            }
             let mut inputs = self
                 .sync_layer
                 .confirmed_inputs(self.next_spectator_frame, &self.local_connect_status);
@@ -1157,7 +1163,7 @@ impl<T: Config> P2PSession<T> {
                     self.input_history[*cursor as usize].clone(),
                     &self.local_connect_status,
                 );
-                *cursor += 1;
+                *cursor = cursor.saturating_add(1);
             }
 
             endpoint.send_all_messages(&mut self.socket);
@@ -1636,6 +1642,14 @@ mod tests {
             last_frame: i32::MAX,
         };
         assert_eq!(session.confirmed_frame(), NULL_FRAME);
+    }
+
+    #[test]
+    fn spectator_streaming_stops_at_frame_limit() {
+        let mut session = session();
+        session.next_spectator_frame = Frame::MAX;
+        session.send_confirmed_inputs_to_spectators(Frame::MAX);
+        assert_eq!(session.next_spectator_frame, Frame::MAX);
     }
 
     #[test]

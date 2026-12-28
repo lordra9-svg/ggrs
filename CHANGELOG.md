@@ -38,6 +38,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: discarding confirmed frames on an empty input queue no longer marks a phantom input as present
 - fix: input-queue frame arithmetic checks for i32 overflow at the frame limit instead of panicking
 - fix: lockstep `advance_frame_with_wait_timeout` skips the wait instead of panicking when the timeout cannot be represented as an instant
+- fix: confirmed-input streaming stops at the frame limit instead of overflowing the spectator frame counter
 - fix: spectator input ingestion rejects invalid player indices and stale frames before creating an input row
 - fix: checksum reports for negative frames are ignored, keeping peer-provided checksum state free of invalid frames
 - fix: sync-layer frame advancement and wait-recommendation deadlines saturate at the frame limit instead of overflowing in long-running sessions
