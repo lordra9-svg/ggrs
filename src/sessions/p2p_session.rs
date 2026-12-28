@@ -1318,8 +1318,17 @@ impl<T: Config> P2PSession<T> {
             }
             // add the input and all associated information
             Event::Input { input, player } => {
-                // input only comes from remote players, not spectators
-                assert!(player < self.num_players as PlayerHandle);
+                // Input events only come from remote players. A spectator
+                // endpoint has handles at or above num_players, and a peer at
+                // such an address could otherwise trigger an out-of-bounds
+                // index here, so ignore those inputs.
+                if player >= self.num_players {
+                    warn!(
+                        "Ignoring input for invalid player handle {player} (num_players {})",
+                        self.num_players
+                    );
+                    return;
+                }
                 if !self.local_connect_status[player].disconnected {
                     // check if the input comes in the correct sequence
                     let current_remote_frame = self.local_connect_status[player].last_frame;
@@ -1574,6 +1583,24 @@ mod tests {
             Frame::MIN,
             "history floor saturates"
         );
+    }
+
+    #[test]
+    fn input_event_for_non_player_handle_is_ignored() {
+        let mut session = session();
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        // A spectator endpoint owns handles >= num_players. An input packet
+        // from that address must not index the player queues.
+        session.handle_event(
+            Event::Input {
+                input: PlayerInput::new(0, 0u8),
+                player: 1,
+            },
+            vec![1],
+            addr,
+        );
+        assert_eq!(session.local_connect_status[0].last_frame, NULL_FRAME);
+        assert_eq!(session.sync_layer.last_added_frame(0), NULL_FRAME);
     }
 
     #[test]
