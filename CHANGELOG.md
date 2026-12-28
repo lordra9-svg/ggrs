@@ -42,6 +42,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: protocol disconnect timeouts that cannot be represented as an instant are compared by elapsed time instead of panicking on overflow
 - fix: spectator catch-up returns the frames already advanced when a later input is missing instead of discarding them and losing state
 - fix: input packets from a spectator address are ignored instead of indexing player state out of bounds
+- fix: adding a spectator when the highest registered handle is the maximum handle is rejected instead of overflowing into an existing handle
 - fix: spectator input ingestion rejects invalid player indices and stale frames before creating an input row
 - fix: checksum reports for negative frames are ignored, keeping peer-provided checksum state free of invalid frames
 - fix: sync-layer frame advancement and wait-recommendation deadlines saturate at the frame limit instead of overflowing in long-running sessions

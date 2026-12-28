@@ -518,12 +518,17 @@ impl<T: Config> P2PSession<T> {
             });
         }
 
-        let handle = self
-            .player_reg
-            .handles
-            .keys()
-            .max()
-            .map_or(self.num_players, |max| (max + 1).max(self.num_players));
+        let handle = match self.player_reg.handles.keys().max() {
+            Some(&max) => {
+                let next = max
+                    .checked_add(1)
+                    .ok_or_else(|| GgrsError::InvalidRequest {
+                        info: "No player handle available for another spectator.".to_owned(),
+                    })?;
+                next.max(self.num_players)
+            }
+            None => self.num_players,
+        };
 
         let mut endpoint = UdpProtocol::new(
             vec![handle],
@@ -1583,6 +1588,24 @@ mod tests {
             Frame::MIN,
             "history floor saturates"
         );
+    }
+
+    #[test]
+    fn add_spectator_rejects_exhausted_handle_space() {
+        let mut session = session();
+        session.late_spectators = true;
+        let existing: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let new_addr: SocketAddr = "127.0.0.1:12346".parse().unwrap();
+        session
+            .player_reg
+            .handles
+            .insert(PlayerHandle::MAX, PlayerType::Spectator(existing));
+
+        assert!(matches!(
+            session.add_spectator(new_addr),
+            Err(GgrsError::InvalidRequest { .. })
+        ));
+        assert_eq!(session.player_reg.spectators.len(), 0);
     }
 
     #[test]
