@@ -46,6 +46,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: adding a spectator when the highest registered handle is the maximum handle is rejected instead of overflowing into an existing handle
 - fix: input-queue delay-gap fill and queue-head arithmetic guard against overflowing at the frame limit
 - fix: spectator input ingestion rejects negative frames
+- fix: rollback skips negative or too-old frames instead of hitting load_frame assertions
 - fix: spectator input ingestion rejects invalid player indices and stale frames before creating an input row
 - fix: checksum reports for negative frames are ignored, keeping peer-provided checksum state free of invalid frames
 - fix: sync-layer frame advancement and wait-recommendation deadlines saturate at the frame limit instead of overflowing in long-running sessions

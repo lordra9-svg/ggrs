@@ -1044,13 +1044,24 @@ impl<T: Config> P2PSession<T> {
             first_incorrect
         };
 
-        // A prediction for a frame that has not been simulated yet, or a
-        // missing saved frame, has nothing to roll back. Ignoring it avoids an
-        // underflow and the load_frame "must be in the past" assertion.
-        if frame_to_load == NULL_FRAME || frame_to_load >= current_frame {
+        // A prediction for a frame that has not been simulated yet, a missing
+        // saved frame, a negative frame, or a frame older than the prediction
+        // window has no loadable state. A peer can request an arbitrary
+        // disconnect frame, so ignore those instead of hitting the load_frame
+        // assertions.
+        let oldest_loadable = current_frame
+            .saturating_sub(Frame::try_from(self.max_prediction).unwrap_or(Frame::MAX));
+        if frame_to_load <= NULL_FRAME
+            || frame_to_load >= current_frame
+            || frame_to_load < oldest_loadable
+        {
             debug!(
                 "Skipping rollback to frame {frame_to_load} (current frame {current_frame}, first incorrect {first_incorrect})"
             );
+            // The incorrect prediction can no longer be corrected; clear the
+            // stale prediction state so later input() and confirmed-frame
+            // bookkeeping do not panic on a frame outside the rollback window.
+            self.sync_layer.reset_prediction();
             return;
         }
 
@@ -1528,6 +1539,68 @@ mod tests {
         // no saved frame exists yet
         session.adjust_gamestate(NULL_FRAME, 0, &mut requests);
         assert!(requests.is_empty());
+
+        // negative frames from a peer-claimed disconnect frame cannot be loaded
+        session.adjust_gamestate(Frame::MIN + 1, 0, &mut requests);
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn adjust_gamestate_skips_frames_older_than_prediction_window() {
+        let mut session = P2PSession::<TestConfig>::new(
+            1,
+            2,
+            Box::new(NoopSocket),
+            PlayerRegistry::new(),
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        // Start predicting frame 0, then receive a mismatching input for it.
+        session
+            .sync_layer
+            .synchronized_inputs(&session.local_connect_status);
+        assert_eq!(
+            session
+                .sync_layer
+                .add_remote_input(0, PlayerInput::new(0, 9u8)),
+            0
+        );
+        for _ in 0..10 {
+            session.sync_layer.advance_frame();
+        }
+        let mut requests = Vec::new();
+        // The mispredicted frame 0 is older than the 2-frame prediction
+        // window; skipping the rollback must clear the stale prediction state.
+        assert_ne!(
+            session.sync_layer.check_simulation_consistency(NULL_FRAME),
+            NULL_FRAME
+        );
+        session.adjust_gamestate(0, 4, &mut requests);
+        assert!(requests.is_empty());
+        assert_eq!(session.sync_layer.current_frame(), 10);
+        assert_eq!(
+            session.sync_layer.check_simulation_consistency(NULL_FRAME),
+            NULL_FRAME
+        );
+        // The session can continue taking sequential inputs after skipping
+        // the stale rollback.
+        for frame in 1..=10 {
+            assert_ne!(
+                session
+                    .sync_layer
+                    .add_remote_input(0, PlayerInput::new(frame, frame as u8)),
+                NULL_FRAME
+            );
+        }
+        // Querying inputs must not trip the first-incorrect-frame assertion.
+        let _ = session
+            .sync_layer
+            .synchronized_inputs(&session.local_connect_status);
     }
 
     #[test]
