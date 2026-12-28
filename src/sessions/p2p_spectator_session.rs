@@ -278,7 +278,7 @@ impl<T: Config> SpectatorSession<T> {
                     );
                     return;
                 }
-                if input.frame < self.last_recv_frame {
+                if input.frame < 0 || input.frame < self.last_recv_frame {
                     warn!(
                         "Ignoring out-of-order spectator input for frame {} (last received {})",
                         input.frame, self.last_recv_frame
@@ -397,6 +397,15 @@ mod tests {
             Event::Input {
                 input: PlayerInput::new(0, 0u8),
                 player: 1,
+            },
+            addr,
+        );
+        assert!(session.inputs.is_empty());
+
+        session.handle_event(
+            Event::Input {
+                input: PlayerInput::new(NULL_FRAME, 1u8),
+                player: 0,
             },
             addr,
         );
