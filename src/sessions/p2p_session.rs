@@ -959,7 +959,7 @@ impl<T: Config> P2PSession<T> {
             );
         }
 
-        let consumed_frame = self.sync_layer.current_frame() - 1;
+        let consumed_frame = self.sync_layer.current_frame().saturating_sub(1);
         let bookkeeping_frame = std::cmp::min(self.confirmed_frame(), consumed_frame);
         self.send_confirmed_inputs_to_spectators(bookkeeping_frame);
         self.sync_layer
@@ -1051,9 +1051,14 @@ impl<T: Config> P2PSession<T> {
         // assertions.
         let oldest_loadable = current_frame
             .saturating_sub(Frame::try_from(self.max_prediction).unwrap_or(Frame::MAX));
+        // With sparse saving the loadable frame is the last saved frame, which
+        // can be newer than a first-incorrect frame reported for an earlier
+        // disconnect. There is no saved state we could correct from, so skip
+        // instead of tripping the assertion below.
         if frame_to_load <= NULL_FRAME
             || frame_to_load >= current_frame
             || frame_to_load < oldest_loadable
+            || frame_to_load > first_incorrect
         {
             debug!(
                 "Skipping rollback to frame {frame_to_load} (current frame {current_frame}, first incorrect {first_incorrect})"
@@ -1543,6 +1548,39 @@ mod tests {
         // negative frames from a peer-claimed disconnect frame cannot be loaded
         session.adjust_gamestate(Frame::MIN + 1, 0, &mut requests);
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn adjust_gamestate_skips_sparse_rollback_older_than_last_saved() {
+        let mut session = P2PSession::<TestConfig>::new(
+            1,
+            8,
+            Box::new(NoopSocket),
+            PlayerRegistry::new(),
+            true,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        for _ in 0..9 {
+            session.sync_layer.advance_frame();
+        }
+        let req = session.sync_layer.save_current_state();
+        if let GgrsRequest::SaveGameState { cell, frame } = req {
+            cell.save(frame, Some(()), None);
+        }
+        session.sync_layer.advance_frame();
+        assert_eq!(session.sync_layer.last_saved_frame(), 9);
+
+        let mut requests = Vec::new();
+        // An earlier disconnect frame asks for a rollback before the only
+        // saved state; there is nothing to load, so it is skipped.
+        session.adjust_gamestate(3, 9, &mut requests);
+        assert!(requests.is_empty());
+        assert_eq!(session.sync_layer.current_frame(), 10);
     }
 
     #[test]

@@ -47,6 +47,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: input-queue delay-gap fill and queue-head arithmetic guard against overflowing at the frame limit
 - fix: spectator input ingestion rejects negative frames
 - fix: rollback skips negative or too-old frames instead of hitting load_frame assertions
+- fix: sparse-saving rollback skips when the only saved state is newer than the first incorrect frame instead of panicking
 - fix: spectator input ingestion rejects invalid player indices and stale frames before creating an input row
 - fix: checksum reports for negative frames are ignored, keeping peer-provided checksum state free of invalid frames
 - fix: sync-layer frame advancement and wait-recommendation deadlines saturate at the frame limit instead of overflowing in long-running sessions
