@@ -347,7 +347,11 @@ impl<T: Config> P2PSession<T> {
             return Ok(requests);
         }
 
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            // An unreasonably large timeout cannot be represented; do not
+            // panic in the public API, just skip the bounded wait.
+            return Ok(requests);
+        };
         while Instant::now() < deadline {
             self.poll_remote_clients();
             if self.lockstep_current_frame_confirmed() {
@@ -1504,6 +1508,27 @@ mod tests {
         // no saved frame exists yet
         session.adjust_gamestate(NULL_FRAME, 0, &mut requests);
         assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn wait_timeout_with_max_duration_does_not_panic() {
+        let mut session: P2PSession<TestConfig> = P2PSession::new(
+            1,
+            0,
+            Box::new(NoopSocket),
+            PlayerRegistry::new(),
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        assert!(session
+            .advance_frame_with_wait_timeout(Duration::MAX)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
