@@ -422,7 +422,8 @@ impl<T: Config> UdpProtocol<T> {
 
                 // trigger a NetworkInterrupted event if we didn't receive a packet for some time
                 if !self.disconnect_notify_sent
-                    && self.last_recv_time + self.disconnect_notify_start < now
+                    && now.saturating_duration_since(self.last_recv_time)
+                        > self.disconnect_notify_start
                 {
                     let duration: Duration = self
                         .disconnect_timeout
@@ -435,7 +436,7 @@ impl<T: Config> UdpProtocol<T> {
 
                 // if we pass the disconnect_timeout threshold, send an event to disconnect
                 if !self.disconnect_event_sent
-                    && self.last_recv_time + self.disconnect_timeout < now
+                    && now.saturating_duration_since(self.last_recv_time) > self.disconnect_timeout
                 {
                     self.event_queue.push_back(Event::Disconnected);
                     self.disconnect_event_sent = true;
@@ -1072,6 +1073,16 @@ mod protocol_tests {
 
         assert_eq!(protocol.last_recv_frame, NULL_FRAME);
         assert!(protocol.event_queue.is_empty());
+    }
+
+    #[test]
+    fn huge_disconnect_timeouts_do_not_panic() {
+        let mut protocol = running_protocol(vec![0], 1);
+        protocol.disconnect_timeout = Duration::MAX;
+        protocol.disconnect_notify_start = Duration::MAX;
+        protocol.last_recv_time = Instant::now();
+        let events: Vec<_> = protocol.poll(&[ConnectionStatus::default()]).collect();
+        assert!(events.is_empty());
     }
 
     #[test]
