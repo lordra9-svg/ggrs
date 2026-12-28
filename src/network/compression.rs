@@ -112,14 +112,17 @@ fn delta_decode(
 
     while pos < data.len() {
         // read the 4-byte length prefix
-        if pos + 4 > data.len() {
+        if data.len() - pos < 4 {
             return Err("truncated length prefix".into());
         }
         let len =
             u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         pos += 4;
 
-        if pos + len > data.len() {
+        // On 32-bit targets (for example wasm32) a u32 length prefix added to
+        // pos can overflow usize, turning into a wrapped slice bound or a
+        // debug-build panic. Check the subtraction instead.
+        if data.len() - pos < len {
             return Err("truncated input data".into());
         }
         let encoded = &data[pos..pos + len];
@@ -303,6 +306,16 @@ mod compression_tests {
         let encoded = encode(&reference, [&input].into_iter());
         let decoded = decode(&reference, &encoded).unwrap();
         assert_eq!(decoded, vec![input]);
+    }
+
+    #[test]
+    fn test_decode_max_length_prefix_is_rejected() {
+        let reference = vec![0u8; 4];
+        // A maximum u32 length prefix with only a couple of bytes following:
+        // adding it to the prefix offset overflows usize on 32-bit targets.
+        let mut raw = vec![0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x02];
+        let bad_data = bitfield_rle::encode(&mut raw);
+        assert!(decode(&reference, &bad_data).is_err());
     }
 
     #[test]
