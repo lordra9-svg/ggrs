@@ -131,20 +131,26 @@ impl<T: Config> SpectatorSession<T> {
 
         for _ in 0..frames_to_advance {
             // get inputs for the next frame
-            let frame_to_grab =
-                self.current_frame
-                    .checked_add(1)
-                    .ok_or_else(|| GgrsError::InvalidRequest {
+            let frame_to_grab = match self.current_frame.checked_add(1) {
+                Some(frame) => frame,
+                None if requests.is_empty() => {
+                    return Err(GgrsError::InvalidRequest {
                         info: "Spectator reached the maximum frame number.".to_owned(),
-                    })?;
-            let synced_inputs = self.inputs_at_frame(frame_to_grab)?;
+                    });
+                }
+                None => break,
+            };
+            let synced_inputs = match self.inputs_at_frame(frame_to_grab) {
+                Ok(inputs) => inputs,
+                Err(err) if requests.is_empty() => return Err(err),
+                Err(_) => break,
+            };
 
+            // advance the frame, but only if grabbing the inputs succeeded
             requests.push(GgrsRequest::AdvanceFrame {
                 inputs: synced_inputs,
             });
-
-            // advance the frame, but only if grabbing the inputs succeeded
-            self.current_frame += 1;
+            self.current_frame = frame_to_grab;
         }
 
         Ok(requests)
@@ -345,6 +351,29 @@ mod tests {
             DesyncDetection::Off,
         );
         SpectatorSession::new(1, Box::new(NoopSocket), host, 10, 1)
+    }
+
+    #[test]
+    fn spectator_catchup_returns_partial_progress_on_input_gap() {
+        let mut session = session();
+        session.state = SessionState::Running;
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        for frame in [0, 1, 3] {
+            session.handle_event(
+                Event::Input {
+                    input: PlayerInput::new(frame, frame as u8),
+                    player: 0,
+                },
+                addr,
+            );
+        }
+        session.max_frames_behind = 1;
+        session.catchup_speed = 4;
+
+        let requests = session.advance_frame().expect("partial catch-up");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(session.current_frame(), 1);
+        assert_eq!(session.frames_behind_host(), 2);
     }
 
     #[test]
