@@ -44,6 +44,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: input packets from a spectator address are ignored instead of indexing player state out of bounds
 - fix: checksum-report tracking is capped so a peer sending reports for many distinct frames cannot grow it without bound
 - fix: adding a spectator when the highest registered handle is the maximum handle is rejected instead of overflowing into an existing handle
+- fix: input-queue delay-gap fill and queue-head arithmetic guard against overflowing at the frame limit
 - fix: spectator input ingestion rejects invalid player indices and stale frames before creating an input row
 - fix: checksum reports for negative frames are ignored, keeping peer-provided checksum state free of invalid frames
 - fix: sync-layer frame advancement and wait-recommendation deadlines saturate at the frame limit instead of overflowing in long-running sessions

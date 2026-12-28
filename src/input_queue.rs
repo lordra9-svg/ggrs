@@ -88,9 +88,17 @@ impl<T: Config> InputQueue<T> {
         }
 
         let fill_count = delay - old_delay;
-        let fill_start = self.last_added_frame + 1;
+        let Ok(fill_count) = i32::try_from(fill_count) else {
+            return Vec::new();
+        };
+        let Some(fill_start) = self.last_added_frame.checked_add(1) else {
+            return Vec::new();
+        };
+        if fill_start.checked_add(fill_count - 1).is_none() {
+            return Vec::new();
+        }
         let last_input = self.inputs[Self::prev_pos(self.head)];
-        (0..fill_count as i32)
+        (0..fill_count)
             .map(|i| PlayerInput::new(fill_start + i, last_input.input))
             .collect()
     }
@@ -229,8 +237,14 @@ impl<T: Config> InputQueue<T> {
     fn add_input_by_frame(&mut self, input: PlayerInput<T::Input>, frame_number: Frame) {
         let previous_position = Self::prev_pos(self.head);
 
-        assert!(self.last_added_frame == NULL_FRAME || frame_number == self.last_added_frame + 1);
-        assert!(frame_number == 0 || self.inputs[previous_position].frame == frame_number - 1);
+        assert!(
+            self.last_added_frame == NULL_FRAME
+                || self.last_added_frame.checked_add(1) == Some(frame_number)
+        );
+        assert!(
+            frame_number == 0
+                || self.inputs[previous_position].frame.checked_add(1) == Some(frame_number)
+        );
 
         // Add the frame to the back of the queue
         self.inputs[self.head] = input;
@@ -269,7 +283,10 @@ impl<T: Config> InputQueue<T> {
         let mut expected_frame = if self.first_frame {
             0
         } else {
-            self.inputs[previous_position].frame + 1
+            match self.inputs[previous_position].frame.checked_add(1) {
+                Some(frame) => frame,
+                None => return NULL_FRAME,
+            }
         };
 
         let Some(input_frame) = input_frame.checked_add(self.frame_delay as i32) else {
@@ -294,7 +311,11 @@ impl<T: Config> InputQueue<T> {
         }
 
         assert!(
-            input_frame == 0 || input_frame == self.inputs[Self::prev_pos(self.head)].frame + 1
+            input_frame == 0
+                || input_frame
+                    == self.inputs[Self::prev_pos(self.head)]
+                        .frame
+                        .saturating_add(1)
         );
         input_frame
     }
@@ -328,6 +349,28 @@ mod input_queue_tests {
         type InputPredictor = PredictRepeatLast;
         type State = Vec<u8>;
         type Address = SocketAddr;
+    }
+
+    #[test]
+    fn test_frame_delay_change_at_frame_limit_returns_no_fills() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        queue.last_added_frame = Frame::MAX;
+        queue.head = 1;
+        queue.inputs[0] = PlayerInput::new(Frame::MAX, TestInput { inp: 7 });
+        assert!(queue.set_frame_delay(1).is_empty());
+    }
+
+    #[test]
+    fn test_add_input_at_frame_limit_does_not_panic() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        queue.last_added_frame = Frame::MAX;
+        queue.last_user_frame = Frame::MAX - 1;
+        queue.head = 1;
+        queue.inputs[0] = PlayerInput::new(Frame::MAX, TestInput { inp: 7 });
+        assert_eq!(
+            queue.add_input(PlayerInput::new(Frame::MAX, TestInput { inp: 8 })),
+            NULL_FRAME
+        );
     }
 
     #[test]
