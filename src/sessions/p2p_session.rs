@@ -590,11 +590,13 @@ impl<T: Config> P2PSession<T> {
     ///
     /// When decreasing delay, inputs that fall inside the now-removed frames are dropped.
     /// When increasing delay, the last known input is replicated to fill the created gap.
-    /// Delays larger than the internal input queue are rejected.
+    /// Delays larger than the internal input queue are rejected, as is a delay increase whose
+    /// gap-fill inputs plus next input cannot fit alongside the already queued inputs.
     ///
     /// # Errors
     /// - Returns [`InvalidRequest`] if the handle does not refer to a local player.
-    /// - Returns [`InvalidRequest`] if the delay exceeds the internal input queue.
+    /// - Returns [`InvalidRequest`] if the delay exceeds the internal input queue or cannot fit
+    ///   alongside already queued inputs.
     ///
     /// [`InvalidRequest`]: GgrsError::InvalidRequest
     pub fn set_input_delay(
@@ -608,6 +610,13 @@ impl<T: Config> P2PSession<T> {
                     return Err(GgrsError::InvalidRequest {
                         info: format!(
                             "Input delay {delay} exceeds the maximum of {MAX_INPUT_DELAY} frames."
+                        ),
+                    });
+                }
+                if !self.sync_layer.can_set_frame_delay(player_handle, delay) {
+                    return Err(GgrsError::InvalidRequest {
+                        info: format!(
+                            "Input delay {delay} does not fit in the input queue after the already queued inputs."
                         ),
                     });
                 }
@@ -1889,5 +1898,49 @@ mod tests {
             last_frame: i32::MAX,
         };
         assert_eq!(session.confirmed_frame(), NULL_FRAME);
+    }
+
+    #[test]
+    fn set_input_delay_rejects_delay_that_cannot_fit() {
+        let mut players = PlayerRegistry::new();
+        players.handles.insert(0, PlayerType::Local);
+        let mut session = P2PSession::<TestConfig>::new(
+            1,
+            8,
+            Box::new(NoopSocket),
+            players,
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        for frame in 0..10 {
+            session.add_local_input(0, frame as u8).unwrap();
+            for request in session.advance_frame().unwrap() {
+                if let GgrsRequest::SaveGameState { cell, frame } = request {
+                    cell.save(frame, Some(()), None);
+                }
+            }
+        }
+
+        let error = session
+            .set_input_delay(0, 127)
+            .expect_err("delay that cannot fit in the queue must be rejected");
+        assert!(matches!(error, GgrsError::InvalidRequest { .. }));
+
+        // The rejected delay must not change the queue delay, so the session
+        // keeps accepting the next frame normally.
+        session.add_local_input(0, 10).unwrap();
+        assert!(session
+            .advance_frame()
+            .unwrap()
+            .iter()
+            .any(|request| matches!(request, GgrsRequest::AdvanceFrame { .. })));
+
+        // A delay that still fits is accepted.
+        assert!(session.set_input_delay(0, 2).is_ok());
     }
 }

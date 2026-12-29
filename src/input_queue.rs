@@ -76,6 +76,24 @@ impl<T: Config> InputQueue<T> {
         self.last_added_frame
     }
 
+    /// Returns true if the queue has room for the fills and next input of a delay change.
+    pub(crate) fn can_set_frame_delay(&self, delay: usize) -> bool {
+        if delay <= self.frame_delay || self.last_added_frame == NULL_FRAME {
+            return true;
+        }
+        let Ok(fill_count) = i32::try_from(delay - self.frame_delay) else {
+            return false;
+        };
+        let Some(fill_start) = self.last_added_frame.checked_add(1) else {
+            return false;
+        };
+        if fill_start.checked_add(fill_count - 1).is_none() {
+            return false;
+        }
+        // The fills plus the next input must all fit in the circular queue.
+        self.length.saturating_add(fill_count as usize) < INPUT_QUEUE_LENGTH
+    }
+
     /// Changes the frame delay and returns any fill inputs that were implicitly added to bridge the
     /// gap. The caller is responsible for sending these to remote peers so they see consecutive
     /// frame numbers.
@@ -363,12 +381,30 @@ mod input_queue_tests {
                 frame
             );
         }
+        assert!(!queue.can_set_frame_delay(127));
+        assert!(queue.can_set_frame_delay(10));
         queue.set_frame_delay(127);
         assert_eq!(
             queue.add_input(PlayerInput::new(10, TestInput { inp: 10 })),
             NULL_FRAME
         );
         assert_eq!(queue.length, 10);
+    }
+
+    #[test]
+    fn test_can_set_frame_delay_requires_room_for_fills_and_next_input() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        for frame in 0..10 {
+            assert_eq!(
+                queue.add_input(PlayerInput::new(frame, TestInput { inp: frame as u8 })),
+                frame
+            );
+        }
+        // Queue length is 10. Fill count 118 plus the queued inputs is 128, so
+        // it would overflow the 128-slot queue; 117 fits exactly.
+        assert!(!queue.can_set_frame_delay(118));
+        assert!(queue.can_set_frame_delay(117));
+        assert!(queue.can_set_frame_delay(0));
     }
 
     #[test]

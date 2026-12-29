@@ -213,6 +213,11 @@ impl<T: Config> SyncLayer<T> {
         }
     }
 
+    pub(crate) fn can_set_frame_delay(&self, player_handle: PlayerHandle, delay: usize) -> bool {
+        assert!(player_handle < self.num_players as PlayerHandle);
+        self.input_queues[player_handle].can_set_frame_delay(delay)
+    }
+
     pub(crate) fn set_frame_delay(
         &mut self,
         player_handle: PlayerHandle,
