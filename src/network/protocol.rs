@@ -809,6 +809,10 @@ impl<T: Config> UdpProtocol<T> {
                 return;
             }
 
+            // Decode every new input before applying any of them: a malformed
+            // trailing input must discard the whole packet instead of leaving a
+            // partial prefix in recv_inputs without running the retention below.
+            let mut decoded_inputs = Vec::with_capacity(recv_inputs.len());
             for (i, inp) in recv_inputs.into_iter().enumerate() {
                 let inp_frame = body.start_frame + i as i32;
                 // skip inputs that we don't need
@@ -820,7 +824,6 @@ impl<T: Config> UdpProtocol<T> {
                     frame: inp_frame,
                     bytes: inp,
                 };
-                // send the input to the session
                 let player_inputs = match input_data.to_player_inputs::<T>(self.handles.len()) {
                     Ok(inputs) => inputs,
                     Err(e) => {
@@ -828,7 +831,12 @@ impl<T: Config> UdpProtocol<T> {
                         return;
                     }
                 };
-                self.recv_inputs.insert(input_data.frame, input_data);
+                decoded_inputs.push((input_data, player_inputs));
+            }
+
+            for (input_data, player_inputs) in decoded_inputs {
+                let inp_frame = input_data.frame;
+                self.recv_inputs.insert(inp_frame, input_data);
                 self.last_recv_frame = inp_frame;
 
                 for (i, player_input) in player_inputs.into_iter().enumerate() {
@@ -1372,6 +1380,29 @@ mod protocol_tests {
 
         assert_eq!(protocol.last_recv_frame, base_frame);
         assert!(protocol.event_queue.is_empty());
+    }
+
+    #[test]
+    fn input_packet_with_malformed_trailing_input_is_fully_discarded() {
+        let mut protocol = running_protocol(vec![0, 1], 2);
+        let blank = blank_input(&protocol);
+        let valid = vec![0_u8, 1_u8];
+        let malformed = vec![0_u8]; // not divisible by two players
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus::default(); 2],
+            disconnect_requested: false,
+            start_frame: 0,
+            ack_frame: NULL_FRAME,
+            base_frame: NULL_FRAME,
+            bytes: encode(&blank, [valid, malformed].iter()),
+        });
+
+        protocol.handle_message(&msg);
+
+        assert_eq!(protocol.last_recv_frame, NULL_FRAME);
+        assert!(protocol.event_queue.is_empty());
+        // Only the blank reference input for NULL_FRAME remains.
+        assert_eq!(protocol.recv_inputs.len(), 1);
     }
 
     #[test]
