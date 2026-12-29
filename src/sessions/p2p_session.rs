@@ -1926,13 +1926,15 @@ mod tests {
             }
         }
 
+        // Increasing the delay without adding an input in between must still
+        // account for the whole pending gap, not only the latest increment.
+        session.set_input_delay(0, 100).unwrap();
         let error = session
             .set_input_delay(0, 127)
             .expect_err("delay that cannot fit in the queue must be rejected");
         assert!(matches!(error, GgrsError::InvalidRequest { .. }));
 
-        // The rejected delay must not change the queue delay, so the session
-        // keeps accepting the next frame normally.
+        // The session keeps accepting the next frame normally.
         session.add_local_input(0, 10).unwrap();
         assert!(session
             .advance_frame()

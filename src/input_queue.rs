@@ -76,12 +76,24 @@ impl<T: Config> InputQueue<T> {
         self.last_added_frame
     }
 
+    /// The delay currently reflected by the queued frames. This can differ from
+    /// `frame_delay` when the delay was changed without adding a new input.
+    fn effective_delay(&self) -> usize {
+        self.last_added_frame
+            .saturating_sub(self.last_user_frame)
+            .max(0) as usize
+    }
+
     /// Returns true if the queue has room for the fills and next input of a delay change.
     pub(crate) fn can_set_frame_delay(&self, delay: usize) -> bool {
-        if delay <= self.frame_delay || self.last_added_frame == NULL_FRAME {
+        if self.last_added_frame == NULL_FRAME {
             return true;
         }
-        let Ok(fill_count) = i32::try_from(delay - self.frame_delay) else {
+        let effective_delay = self.effective_delay();
+        if delay <= effective_delay {
+            return true;
+        }
+        let Ok(fill_count) = i32::try_from(delay - effective_delay) else {
             return false;
         };
         let Some(fill_start) = self.last_added_frame.checked_add(1) else {
@@ -98,15 +110,18 @@ impl<T: Config> InputQueue<T> {
     /// gap. The caller is responsible for sending these to remote peers so they see consecutive
     /// frame numbers.
     pub(crate) fn set_frame_delay(&mut self, delay: usize) -> Vec<PlayerInput<T::Input>> {
-        let old_delay = self.frame_delay;
+        let effective_delay = if self.last_added_frame == NULL_FRAME {
+            0
+        } else {
+            self.effective_delay()
+        };
         self.frame_delay = delay;
 
-        if delay <= old_delay || self.last_added_frame == NULL_FRAME {
+        if delay <= effective_delay || self.last_added_frame == NULL_FRAME {
             return Vec::new();
         }
 
-        let fill_count = delay - old_delay;
-        let Ok(fill_count) = i32::try_from(fill_count) else {
+        let Ok(fill_count) = i32::try_from(delay - effective_delay) else {
             return Vec::new();
         };
         let Some(fill_start) = self.last_added_frame.checked_add(1) else {
@@ -405,6 +420,21 @@ mod input_queue_tests {
         assert!(!queue.can_set_frame_delay(118));
         assert!(queue.can_set_frame_delay(117));
         assert!(queue.can_set_frame_delay(0));
+    }
+
+    #[test]
+    fn test_repeated_delay_changes_measure_the_whole_pending_gap() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        for frame in 0..10 {
+            queue.add_input(PlayerInput::new(frame, TestInput { inp: frame as u8 }));
+        }
+        assert!(queue.can_set_frame_delay(100));
+        queue.set_frame_delay(100);
+        // No input was added between the two changes, so the queued frames
+        // still have delay 0 and a delay of 127 needs 127 fill slots.
+        assert!(!queue.can_set_frame_delay(127));
+        assert!(queue.can_set_frame_delay(117));
+        assert_eq!(queue.set_frame_delay(117).len(), 117);
     }
 
     #[test]
