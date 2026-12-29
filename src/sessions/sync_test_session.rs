@@ -114,6 +114,15 @@ impl<T: Config> SyncTestSession<T> {
     /// [`Vec<GgrsRequest>`]: GgrsRequest
     /// [`MismatchedChecksum`]: GgrsError::MismatchedChecksum
     pub fn advance_frame(&mut self) -> Result<Vec<GgrsRequest<T>>, GgrsError> {
+        // We require inputs for all players before changing any session state:
+        // comparing checksums prunes history and simulates rollbacks, so a
+        // missing-input error must not be returned after that work ran.
+        if self.num_players != self.local_inputs.len() {
+            return Err(GgrsError::InvalidRequest {
+                info: "Missing local input while calling advance_frame().".to_owned(),
+            });
+        }
+
         let mut requests = Vec::new();
 
         // if we advanced far enough into the game do comparisons and rollbacks
@@ -137,12 +146,6 @@ impl<T: Config> SyncTestSession<T> {
             self.adjust_gamestate(frame_to, &mut requests);
         }
 
-        // we require inputs for all players
-        if self.num_players != self.local_inputs.len() {
-            return Err(GgrsError::InvalidRequest {
-                info: "Missing local input while calling advance_frame().".to_owned(),
-            });
-        }
         // pass all inputs into the sync layer
         for (&handle, &input) in self.local_inputs.iter() {
             // send the input into the sync layer
@@ -244,5 +247,60 @@ impl<T: Config> SyncTestSession<T> {
             requests.push(GgrsRequest::AdvanceFrame { inputs });
         }
         assert_eq!(self.sync_layer.current_frame(), start_frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PredictRepeatLast;
+    use std::net::SocketAddr;
+
+    struct TestConfig;
+
+    impl Config for TestConfig {
+        type Input = u8;
+        type InputPredictor = PredictRepeatLast;
+        type State = ();
+        type Address = SocketAddr;
+    }
+
+    fn fulfill(requests: Vec<GgrsRequest<TestConfig>>) {
+        for request in requests {
+            if let GgrsRequest::SaveGameState { cell, frame } = request {
+                cell.save(frame, Some(()), Some(frame as u128));
+            }
+        }
+    }
+
+    #[test]
+    fn missing_input_returns_before_checksum_mismatch() {
+        let mut session = SyncTestSession::<TestConfig>::new(1, 8, 2, 0);
+        for frame in 0..10 {
+            session.add_local_input(0, frame as u8).unwrap();
+            fulfill(session.advance_frame().unwrap());
+        }
+        assert_eq!(session.current_frame(), 10);
+
+        // Corrupt a checksum in the current check window so the next checksum
+        // comparison would fail if it ran.
+        let frame = (session.current_frame() - session.check_distance as Frame).max(0);
+        let previous = session.checksum_history.insert(frame, Some(999_999));
+        assert!(previous.is_some(), "frame {frame} should be in history");
+
+        // Missing input must be reported before comparing checksums or
+        // simulating rollback requests.
+        let result = session.advance_frame();
+        assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+        assert_eq!(
+            session.checksum_history.get(&frame),
+            Some(&Some(999_999)),
+            "the rejected call must not touch checksum history"
+        );
+
+        // Adding the missing input exposes the corrupted checksum as before.
+        session.add_local_input(0, 10).unwrap();
+        let result = session.advance_frame();
+        assert!(matches!(result, Err(GgrsError::MismatchedChecksum { .. })));
     }
 }

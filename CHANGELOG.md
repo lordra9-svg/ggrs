@@ -13,6 +13,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: rollback on caught-up player disconnect when the spectator has caught up (fixes issue with desync detection)
 - fix: malformed input packets are now discarded with warnings instead of panicking when connection status lengths, start frames, compressed payloads, or decoded player input shapes are invalid
 - fix: malformed input packets with an invalid trailing input are discarded as a whole instead of applying their valid prefix and leaving received inputs unretained
+- fix: a sync-test `advance_frame()` call with missing local input returns `InvalidRequest` before pruning checksum history or scheduling rollback requests, so a rejected call leaves the session unchanged
 - fix: input delays larger than the circular input queue are rejected at session start and by `set_input_delay` instead of panicking while filling the queue
 - fix: negative or `NULL_FRAME` time-sync samples are ignored, so a missing frame cannot overwrite an unrelated slot in the rolling window
 - fix: UDP send and RTT timestamping no longer panic on serialization failure or a system clock set before the Unix epoch
