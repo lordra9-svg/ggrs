@@ -39,6 +39,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: rollback skips loading a `NULL_FRAME` or a not-yet-simulated future frame instead of underflowing or tripping `load_frame` bounds assertions
 - fix: discarding confirmed frames on an empty input queue no longer marks a phantom input as present
 - fix: input-queue frame arithmetic checks for i32 overflow at the frame limit instead of panicking
+- fix: input lookup on an empty queue saturates its offset calculation instead of overflowing when the requested frame is the frame limit
 - fix: lockstep `advance_frame_with_wait_timeout` skips the wait instead of panicking when the timeout cannot be represented as an instant
 - fix: confirmed-input streaming stops at the frame limit instead of overflowing the spectator frame counter
 - fix: protocol disconnect timeouts that cannot be represented as an instant are compared by elapsed time instead of panicking on overflow

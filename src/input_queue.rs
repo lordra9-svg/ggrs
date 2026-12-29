@@ -200,7 +200,10 @@ impl<T: Config> InputQueue<T> {
         // We currently don't have a prediction frame
         if self.prediction.frame < 0 {
             //  If the frame requested is in our range, fetch it out of the queue and return it.
-            let mut offset: usize = (requested_frame - self.inputs[self.tail].frame) as usize;
+            // Use saturating subtraction: with an empty queue the tail frame is NULL_FRAME, and
+            // requesting Frame::MAX would otherwise overflow before the length check.
+            let mut offset: usize =
+                requested_frame.saturating_sub(self.inputs[self.tail].frame) as usize;
 
             if offset < self.length {
                 offset = (offset + self.tail) % INPUT_QUEUE_LENGTH;
@@ -446,6 +449,13 @@ mod input_queue_tests {
             MAX_INPUT_DELAY as Frame
         );
         assert_eq!(queue.length, INPUT_QUEUE_LENGTH);
+    }
+
+    #[test]
+    fn test_input_at_frame_limit_on_empty_queue_predicts_instead_of_overflowing() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        let (_, status) = queue.input(Frame::MAX);
+        assert_eq!(status, InputStatus::Predicted);
     }
 
     #[test]
