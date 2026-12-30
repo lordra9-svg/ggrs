@@ -14,7 +14,7 @@ use tracing::{trace, warn};
 
 use instant::{Duration, Instant};
 use std::collections::vec_deque::Drain;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::convert::TryFrom;
 use std::ops::Add;
 
@@ -26,6 +26,10 @@ const PENDING_OUTPUT_SIZE: usize = 128;
 /// How often to re-send handshake packets while waiting for the remote to respond.
 /// Only active during the synchronization phase (typically < 1 second).
 const SYNC_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+/// Upper bound on outstanding handshake nonces. Each retry adds one and a peer
+/// that never answers keeps the session synchronizing forever, so the set must
+/// stay bounded.
+const MAX_SYNC_REQUESTS: usize = 64;
 /// How often to re-send input packets that have not yet been acknowledged by the remote.
 /// At 60 FPS inputs are already sent every ~16ms; this is the explicit retry floor for
 /// cases where a packet is dropped and no subsequent frame sends cover it in time.
@@ -178,7 +182,7 @@ where
     // state
     state: ProtocolState,
     sync_remaining_roundtrips: u32,
-    sync_random_requests: HashSet<u32>,
+    sync_random_requests: VecDeque<u32>,
     running_last_quality_report: Instant,
     running_last_input_recv: Instant,
     disconnect_notify_sent: bool,
@@ -265,7 +269,7 @@ impl<T: Config> UdpProtocol<T> {
             // state
             state: ProtocolState::Initializing,
             sync_remaining_roundtrips: NUM_SYNC_PACKETS,
-            sync_random_requests: HashSet::new(),
+            sync_random_requests: VecDeque::new(),
             running_last_quality_report: Instant::now(),
             running_last_input_recv: Instant::now(),
             disconnect_notify_sent: false,
@@ -594,7 +598,13 @@ impl<T: Config> UdpProtocol<T> {
     fn send_sync_request(&mut self) {
         self.last_sync_request_time = Instant::now();
         let random_number = rand::random::<u32>();
-        self.sync_random_requests.insert(random_number);
+        if self.sync_random_requests.len() >= MAX_SYNC_REQUESTS {
+            // A peer that never replies keeps us in Synchronizing while poll
+            // queues a fresh nonce every retry. Evict the oldest nonce so the
+            // window stays bounded while recent retries still match.
+            self.sync_random_requests.pop_front();
+        }
+        self.sync_random_requests.push_back(random_number);
         let body = SyncRequest {
             random_request: random_number,
         };
@@ -685,9 +695,14 @@ impl<T: Config> UdpProtocol<T> {
             return;
         }
         // this is not the correct reply
-        if !self.sync_random_requests.remove(&body.random_reply) {
+        let Some(position) = self
+            .sync_random_requests
+            .iter()
+            .position(|&request| request == body.random_reply)
+        else {
             return;
-        }
+        };
+        self.sync_random_requests.remove(position);
         // the sync reply is good, so we send a sync request again until we have finished the required roundtrips. Then, we can conclude the syncing process.
         self.sync_remaining_roundtrips -= 1;
         if self.sync_remaining_roundtrips > 0 {
@@ -1154,6 +1169,34 @@ mod protocol_tests {
 
         assert_eq!(protocol.last_recv_frame, NULL_FRAME);
         assert!(protocol.event_queue.is_empty());
+    }
+
+    #[test]
+    fn sync_requests_stay_bounded_while_waiting_for_a_peer() {
+        let mut protocol = UdpProtocol::<TestConfig>::new(
+            vec![0],
+            localhost(9000),
+            1,
+            1,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+            60,
+            DesyncDetection::Off,
+        );
+        protocol.synchronize();
+
+        for _ in 0..(MAX_SYNC_REQUESTS * 4) {
+            protocol.send_sync_request();
+        }
+
+        assert_eq!(protocol.sync_random_requests.len(), MAX_SYNC_REQUESTS);
+        let sent = *protocol.sync_random_requests.front().unwrap();
+        let reply = Message {
+            header: MessageHeader { magic: 0 },
+            body: MessageBody::SyncReply(SyncReply { random_reply: sent }),
+        };
+        protocol.handle_message(&reply);
+        assert_eq!(protocol.sync_remaining_roundtrips, NUM_SYNC_PACKETS - 1);
     }
 
     #[test]
