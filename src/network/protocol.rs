@@ -852,12 +852,17 @@ impl<T: Config> UdpProtocol<T> {
 
             // the peer only moves its base frame forward, so older inputs are never needed again.
             // A well-behaved peer never has more than PENDING_OUTPUT_SIZE inputs pending, which
-            // bounds what we keep even if it never advances its base frame.
+            // bounds what we keep even if it never advances its base frame. The blank input
+            // (NULL_FRAME) is always kept: a peer that has not heard our first ack resends from
+            // its first input encoded against the blank input, and that could happen after we
+            // have received more than PENDING_OUTPUT_SIZE frames from it.
             let oldest_kept = std::cmp::max(
                 body.base_frame,
-                self.last_recv_frame - PENDING_OUTPUT_SIZE as i32,
+                self.last_recv_frame
+                    .saturating_sub(PENDING_OUTPUT_SIZE as i32),
             );
-            self.recv_inputs.retain(|&k, _| k >= oldest_kept);
+            self.recv_inputs
+                .retain(|&k, _| k == NULL_FRAME || k >= oldest_kept);
         } else {
             trace!(
                 "Discarding input packet starting at frame {} without decode reference frame {} (last received frame {})",
@@ -1301,8 +1306,18 @@ mod protocol_tests {
             protocol.handle_message(&msg);
         }
         assert_eq!(protocol.last_recv_frame, 41);
-        // inputs before the sender's base frame are no longer needed
-        assert_eq!(protocol.recv_inputs.keys().min(), Some(&20));
+        // inputs before the sender's base frame are no longer needed, except
+        // the blank reference kept for peers that have not heard an ack yet
+        assert!(protocol.recv_inputs.contains_key(&NULL_FRAME));
+        assert_eq!(
+            protocol
+                .recv_inputs
+                .keys()
+                .copied()
+                .filter(|&k| k != NULL_FRAME)
+                .min(),
+            Some(20)
+        );
     }
 
     #[test]
@@ -1403,6 +1418,45 @@ mod protocol_tests {
         assert!(protocol.event_queue.is_empty());
         // Only the blank reference input for NULL_FRAME remains.
         assert_eq!(protocol.recv_inputs.len(), 1);
+    }
+
+    #[test]
+    fn blank_reference_input_is_kept_for_peers_that_have_not_acked() {
+        // With input delay, the peer's first input can be far above frame 0.
+        // Once we have received inputs up to frame 128 while the peer still
+        // encodes against the blank input (it has not heard our ack), the
+        // retention window must not drop the blank reference, or every later
+        // packet from that peer is undecodable even though it contains new
+        // frames.
+        let mut protocol = running_protocol(vec![0], 1);
+        let blank = blank_input(&protocol);
+        let first_frame = 100;
+        let inputs: Vec<Vec<u8>> = (0..29).map(test_input).collect(); // frames 100..=128
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus::default(); 1],
+            disconnect_requested: false,
+            start_frame: first_frame,
+            ack_frame: NULL_FRAME,
+            base_frame: NULL_FRAME,
+            bytes: encode(&blank, inputs.iter()),
+        });
+        protocol.handle_message(&msg);
+        assert_eq!(protocol.last_recv_frame, 128);
+        assert!(protocol.recv_inputs.contains_key(&NULL_FRAME));
+
+        // The peer missed our ack, adds frame 129, and resends from its first
+        // input encoded against the blank input.
+        let inputs: Vec<Vec<u8>> = (0..30).map(test_input).collect(); // frames 100..=129
+        let resend = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus::default(); 1],
+            disconnect_requested: false,
+            start_frame: first_frame,
+            ack_frame: NULL_FRAME,
+            base_frame: NULL_FRAME,
+            bytes: encode(&blank, inputs.iter()),
+        });
+        protocol.handle_message(&resend);
+        assert_eq!(protocol.last_recv_frame, 129);
     }
 
     #[test]
