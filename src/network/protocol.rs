@@ -518,6 +518,19 @@ impl<T: Config> UdpProtocol<T> {
             return;
         }
 
+        // we should never have so much pending input for a remote player (if they didn't ack, we should stop at MAX_PREDICTION_THRESHOLD)
+        // this is a spectator that didn't ack our input, we just disconnect them.
+        // Never encode more than PENDING_OUTPUT_SIZE pending inputs into a
+        // packet: the receiver rejects any packet that decodes to more than
+        // that, and a single call can send many confirmed inputs at once.
+        if self.pending_output.len() >= PENDING_OUTPUT_SIZE {
+            if !self.disconnect_event_sent {
+                self.event_queue.push_back(Event::Disconnected);
+                self.disconnect_event_sent = true;
+            }
+            return;
+        }
+
         // register the input and advantages in the time sync layer
         self.time_sync_layer.advance_frame(
             endpoint_data.frame,
@@ -526,13 +539,6 @@ impl<T: Config> UdpProtocol<T> {
         );
 
         self.pending_output.push_back(endpoint_data);
-
-        // we should never have so much pending input for a remote player (if they didn't ack, we should stop at MAX_PREDICTION_THRESHOLD)
-        // this is a spectator that didn't ack our input, we just disconnect them
-        if self.pending_output.len() > PENDING_OUTPUT_SIZE {
-            self.event_queue.push_back(Event::Disconnected);
-        }
-
         self.send_pending_output(connect_status);
     }
 
@@ -1093,6 +1099,41 @@ mod protocol_tests {
             bytes: u64::MAX.to_le_bytes().to_vec(),
         };
         assert!(input.to_player_inputs::<AllocConfig>(1).is_err());
+    }
+
+    #[test]
+    fn pending_output_stops_at_the_receiver_window() {
+        let mut protocol = running_protocol(vec![0], 1);
+        let status = vec![ConnectionStatus::default()];
+        for frame in 0..PENDING_OUTPUT_SIZE as Frame + 5 {
+            protocol.send_input_bytes(
+                InputBytes {
+                    frame,
+                    bytes: test_input(frame as u8),
+                },
+                &status,
+            );
+        }
+
+        assert_eq!(protocol.pending_output_len(), PENDING_OUTPUT_SIZE);
+        assert_eq!(
+            protocol
+                .event_queue
+                .iter()
+                .filter(|event| matches!(event, Event::Disconnected))
+                .count(),
+            1
+        );
+
+        // The largest packet the sender queued must still be accepted by the
+        // receiver's decoded-input limit.
+        let input = match protocol.send_queue.back().map(|msg| &msg.body) {
+            Some(MessageBody::Input(input)) => input,
+            other => panic!("expected an input message, got {other:?}"),
+        };
+        let blank = InputBytes::zeroed::<TestConfig>(1).bytes;
+        let decoded = decode(&blank, &input.bytes).expect("decode pending packet");
+        assert_eq!(decoded.len(), PENDING_OUTPUT_SIZE);
     }
 
     #[test]

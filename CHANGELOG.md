@@ -15,6 +15,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: malformed input packets with an invalid trailing input are discarded as a whole instead of applying their valid prefix and leaving received inputs unretained
 - fix: the blank decode reference for a peer's first input is retained, so resends encoded against it keep decoding after more than the pending-output window of frames has been received
 - fix: malformed or undecodable input packets are validated before their acknowledgement and connection-status updates are applied, so a discarded packet leaves the protocol state unchanged
+- fix: the sender stops queueing inputs at the pending-output window and reports one disconnect, so a single packet can no longer encode more inputs than the receiver accepts
 - fix: a sync-test `advance_frame()` call with missing local input returns `InvalidRequest` before pruning checksum history or scheduling rollback requests, so a rejected call leaves the session unchanged
 - fix: input delays larger than the circular input queue are rejected at session start and by `set_input_delay` instead of panicking while filling the queue
 - fix: input delays larger than the signed frame type are rejected even on an empty input queue and drop new inputs instead of truncating to a small positive delay
