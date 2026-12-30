@@ -630,7 +630,14 @@ impl<T: Config> P2PSession<T> {
                         ),
                     });
                 }
-                if delay.saturating_add(self.max_prediction) >= MAX_INPUT_DELAY {
+                // Lockstep confirmation lags the game frame by one extra tick,
+                // so it needs one more slot than the rollback formula reserves.
+                let queue_limit = if self.max_prediction == 0 {
+                    MAX_INPUT_DELAY - 1
+                } else {
+                    MAX_INPUT_DELAY
+                };
+                if delay.saturating_add(self.max_prediction) >= queue_limit {
                     return Err(GgrsError::InvalidRequest {
                         info: format!(
                             "Input delay {delay} plus maximum prediction window {} exceeds the input queue capacity.",
@@ -1050,18 +1057,19 @@ impl<T: Config> P2PSession<T> {
             (disconnect, real) => std::cmp::min(disconnect, real),
         };
         if first_incorrect != NULL_FRAME {
-            if self.rollback_target(first_incorrect).is_none()
-                && real_incorrect != NULL_FRAME
-                && real_incorrect != first_incorrect
-                && self.rollback_target(real_incorrect).is_some()
+            if self.disconnect_frame != NULL_FRAME
+                && self.rollback_target(self.disconnect_frame).is_none()
             {
                 // A stale disconnect frame (for example one older than the last
-                // confirmed frame) cannot be rolled back to. It must not mask a
-                // real misprediction from a connected peer that can still be
-                // corrected by rolling back to the later frame.
+                // confirmed frame) cannot be rolled back to. Ignore it entirely:
+                // it must not mask a real misprediction from a connected peer,
+                // and when there is no real mismatch it must not clear live
+                // predictions that are needed to detect one arriving later.
                 first_incorrect = real_incorrect;
             }
-            self.adjust_gamestate(first_incorrect, confirmed_frame, requests);
+            if first_incorrect != NULL_FRAME {
+                self.adjust_gamestate(first_incorrect, confirmed_frame, requests);
+            }
             self.disconnect_frame = NULL_FRAME;
         }
 
@@ -2153,6 +2161,95 @@ mod tests {
                 "sparse_saving={sparse_saving}"
             );
             assert_eq!(session.disconnect_frame, NULL_FRAME);
+            assert_eq!(
+                session.sync_layer.check_simulation_consistency(NULL_FRAME),
+                NULL_FRAME
+            );
+        }
+    }
+
+    #[test]
+    fn stale_disconnect_preserves_live_predictions_for_later_mismatch() {
+        for sparse_saving in [false, true] {
+            let mut session = P2PSession::<TestConfig>::new(
+                2,
+                8,
+                Box::new(NoopSocket),
+                PlayerRegistry::new(),
+                sparse_saving,
+                DesyncDetection::Off,
+                0,
+                60,
+                false,
+                Duration::from_millis(2000),
+                Duration::from_millis(500),
+            );
+            for frame in 0..18 {
+                assert_eq!(
+                    session
+                        .sync_layer
+                        .add_remote_input(0, PlayerInput::new(frame, frame as u8)),
+                    frame
+                );
+                if frame <= 10 {
+                    assert_eq!(
+                        session
+                            .sync_layer
+                            .add_remote_input(1, PlayerInput::new(frame, frame as u8)),
+                        frame
+                    );
+                }
+                if !sparse_saving || frame == 10 {
+                    let req = session.sync_layer.save_current_state();
+                    if let GgrsRequest::SaveGameState { cell, frame } = req {
+                        cell.save(frame, Some(()), None);
+                    }
+                }
+                // Requests for frames 11..17 predict player 1's inputs.
+                let _ = session
+                    .sync_layer
+                    .synchronized_inputs(&session.local_connect_status);
+                session.sync_layer.advance_frame();
+            }
+            assert_eq!(session.sync_layer.current_frame(), 18);
+            session
+                .sync_layer
+                .set_last_confirmed_frame(10, sparse_saving);
+            assert_eq!(
+                session.sync_layer.check_simulation_consistency(NULL_FRAME),
+                NULL_FRAME
+            );
+
+            // A stalled tick sees only a stale, unloadable disconnect frame. It
+            // must not clear the live prediction waiting on frame 11.
+            session.disconnect_frame = 3;
+            let mut requests = Vec::new();
+            session.handle_rollback_and_save(10, &mut requests);
+            assert_eq!(session.disconnect_frame, NULL_FRAME);
+
+            // A differing input for predicted frame 11 arrives afterwards and
+            // must still be detected and rolled back to the corrected state.
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_remote_input(1, PlayerInput::new(11, 99u8)),
+                11
+            );
+            assert_ne!(
+                session.sync_layer.check_simulation_consistency(NULL_FRAME),
+                NULL_FRAME
+            );
+            let mut requests = Vec::new();
+            session.handle_rollback_and_save(10, &mut requests);
+            let loaded = requests.iter().find_map(|request| match request {
+                GgrsRequest::LoadGameState { frame, .. } => Some(*frame),
+                _ => None,
+            });
+            assert_eq!(
+                loaded,
+                Some(if sparse_saving { 10 } else { 11 }),
+                "sparse_saving={sparse_saving}"
+            );
             assert_eq!(
                 session.sync_layer.check_simulation_consistency(NULL_FRAME),
                 NULL_FRAME

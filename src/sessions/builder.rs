@@ -342,7 +342,14 @@ impl<T: Config> SessionBuilder<T> {
                 ),
             });
         }
-        if self.input_delay.saturating_add(self.max_prediction) >= MAX_INPUT_DELAY {
+        // Lockstep confirmation lags the game frame by one extra tick, so it
+        // needs one more slot than the rollback formula reserves.
+        let queue_limit = if self.max_prediction == 0 {
+            MAX_INPUT_DELAY - 1
+        } else {
+            MAX_INPUT_DELAY
+        };
+        if self.input_delay.saturating_add(self.max_prediction) >= queue_limit {
             return Err(GgrsError::InvalidRequest {
                 info: format!(
                     "Input delay {} plus maximum prediction window {} exceeds the input queue capacity.",

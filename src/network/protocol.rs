@@ -959,6 +959,13 @@ impl<T: Config> UdpProtocol<T> {
             .retain(|&frame, _| frame == NULL_FRAME || frame <= last_accepted_frame);
         self.send_queue
             .retain(|msg| !matches!(msg.body, MessageBody::InputAck(_)));
+        // Queued Input retries can also carry an acknowledgement. Lower those
+        // too so a retry cannot acknowledge a frame the session rejected.
+        for msg in &mut self.send_queue {
+            if let MessageBody::Input(body) = &mut msg.body {
+                body.ack_frame = body.ack_frame.min(last_accepted_frame);
+            }
+        }
         self.send_input_ack();
     }
 
@@ -1305,29 +1312,50 @@ mod protocol_tests {
                 .wrapping_add(1442695040888963407);
             state
         };
-        for _ in 0..2000 {
+        let mut valid_input_cases = 0;
+        for case in 0..2000 {
             let mut protocol = running_protocol(vec![0], 1);
-            let statuses = match next() % 3 {
-                0 => Vec::new(),
-                1 => vec![ConnectionStatus::default()],
-                _ => vec![
-                    ConnectionStatus {
-                        disconnected: next() % 2 == 0,
-                        last_frame: next() as i32,
-                    };
-                    2
-                ],
-            };
             let bytes: Vec<u8> = (0..(next() % 32)).map(|_| next() as u8).collect();
-            let body = match next() % 8 {
-                0 => MessageBody::Input(Input {
-                    peer_connect_status: statuses,
-                    disconnect_requested: next() % 2 == 0,
-                    start_frame: next() as i32,
-                    ack_frame: next() as i32,
-                    base_frame: next() as i32,
-                    bytes,
-                }),
+            // Cycle variants independently of the payload generator so every
+            // message kind, including Input, reaches its handler.
+            let mut valid_input_frame = None;
+            let body = match case % 8 {
+                0 => {
+                    let start_frame = (next() % (PENDING_OUTPUT_SIZE as u64 + 1)) as Frame;
+                    let base_frame = if start_frame > 0 && next() % 2 == 0 {
+                        start_frame - 1
+                    } else {
+                        NULL_FRAME
+                    };
+                    let reference = if base_frame == NULL_FRAME {
+                        blank_input(&protocol)
+                    } else {
+                        let reference = test_input((next() % 256) as u8);
+                        protocol.recv_inputs.insert(
+                            base_frame,
+                            InputBytes {
+                                frame: base_frame,
+                                bytes: reference.clone(),
+                            },
+                        );
+                        reference
+                    };
+                    let valid = next() % 2 == 0;
+                    let payload = if valid {
+                        valid_input_frame = Some(start_frame);
+                        encode(&reference, [test_input(next() as u8)].iter())
+                    } else {
+                        bytes
+                    };
+                    MessageBody::Input(Input {
+                        peer_connect_status: vec![ConnectionStatus::default(); 1],
+                        disconnect_requested: false,
+                        start_frame,
+                        ack_frame: next() as i32,
+                        base_frame,
+                        bytes: payload,
+                    })
+                }
                 1 => MessageBody::InputAck(InputAck {
                     ack_frame: next() as i32,
                 }),
@@ -1356,7 +1384,12 @@ mod protocol_tests {
             };
             let result = catch_unwind(AssertUnwindSafe(|| protocol.handle_message(&message)));
             assert!(result.is_ok(), "malformed message panicked: {message:?}");
+            if let Some(frame) = valid_input_frame {
+                assert_eq!(protocol.last_recv_frame, frame);
+                valid_input_cases += 1;
+            }
         }
+        assert!(valid_input_cases > 0);
     }
 
     #[test]
@@ -1737,6 +1770,15 @@ mod protocol_tests {
         assert_eq!(protocol.last_recv_frame, 3);
         assert_eq!(protocol.queued_input_acks(), vec![3]);
 
+        let queued_payload = encode(&inputs[1], inputs[2..].iter());
+        protocol.queue_message(MessageBody::Input(Input {
+            peer_connect_status: vec![ConnectionStatus::default(); 1],
+            disconnect_requested: false,
+            start_frame: 2,
+            ack_frame: 3,
+            base_frame: 1,
+            bytes: queued_payload.clone(),
+        }));
         protocol.rewind_input_recv(1);
         assert_eq!(protocol.last_recv_frame, 1);
         assert!(protocol.recv_inputs.contains_key(&NULL_FRAME));
@@ -1745,6 +1787,17 @@ mod protocol_tests {
         assert!(!protocol.recv_inputs.contains_key(&2));
         assert!(!protocol.recv_inputs.contains_key(&3));
         assert_eq!(protocol.queued_input_acks(), vec![1]);
+        let queued_input = protocol
+            .send_queue
+            .iter()
+            .find_map(|msg| match &msg.body {
+                MessageBody::Input(body) => Some(body),
+                _ => None,
+            })
+            .expect("queued retry input");
+        assert_eq!(queued_input.ack_frame, 1);
+        assert_eq!(queued_input.base_frame, 1);
+        assert_eq!(queued_input.bytes, queued_payload);
 
         // The peer resends the rejected tail encoded against the accepted base.
         let msg = input_message(Input {

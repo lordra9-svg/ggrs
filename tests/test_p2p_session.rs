@@ -388,6 +388,40 @@ fn test_max_prediction_beyond_frame_limit_is_rejected() {
 
 #[test]
 #[serial]
+fn test_lockstep_input_delay_reserves_extra_queue_slot() {
+    // Lockstep confirmation lags one extra tick: delay 125 fits, delay 126 does not.
+    let socket = UdpNonBlockingSocket::bind_to_port(7787).unwrap();
+    let result = SessionBuilder::<StubConfig>::new()
+        .with_max_prediction_window(0)
+        .with_input_delay(126)
+        .add_player(PlayerType::Local, 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8888)), 1)
+        .unwrap()
+        .start_p2p_session(socket);
+    assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+
+    let socket = UdpNonBlockingSocket::bind_to_port(7788).unwrap();
+    assert!(SessionBuilder::<StubConfig>::new()
+        .with_max_prediction_window(0)
+        .with_input_delay(125)
+        .add_player(PlayerType::Local, 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8889)), 1)
+        .unwrap()
+        .start_p2p_session(socket)
+        .is_ok());
+
+    let (mut sess1, _sess2) = stubs::make_lockstep_sessions(7789, 8890, 0);
+    assert!(matches!(
+        sess1.set_input_delay(0, 126),
+        Err(GgrsError::InvalidRequest { .. })
+    ));
+    assert!(sess1.set_input_delay(0, 125).is_ok());
+}
+
+#[test]
+#[serial]
 fn test_input_delay_plus_prediction_window_beyond_queue_is_rejected() {
     // Default prediction window is 8: delay 118 + 8 = 126 fits, delay 119 + 8 = 127 does not.
     let socket = UdpNonBlockingSocket::bind_to_port(7784).unwrap();

@@ -13,8 +13,11 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: padded input packets with trailing bytes are dropped instead of retaining oversized decode references for later delta-encoded packets
 - fix: input batches are encoded as the largest leading prefix that fits the receiver's decoded-size limit, and a single oversized input reports one disconnect instead of queueing an undecodable packet
 - fix: a remote input rejected by the session queue rewinds the protocol acknowledgement so the sender keeps it pending and retransmits it, instead of losing the acknowledged frame and stalling the player
+- fix: rewinding a rejected remote input also lowers acknowledgements carried by queued retry packets, so a retry cannot make the sender drop the rejected frame
 - fix: stale disconnect frames no longer mask a real misprediction from a connected peer, so rollback still loads and resimulates the correct frame
+- fix: skipping an unloadable stale disconnect no longer clears live prediction state, so a later misprediction from a connected peer is still detected and rolled back
 - fix: local input queues are preflighted before committing or advancing, and input delay plus prediction/check window combinations that do not fit the queue are rejected at build time and in `set_input_delay`
+- fix: lockstep sessions reserve the extra queue slot used by their delayed confirmation bookkeeping, rejecting input delay 126 while allowing 125
 - fix: sync-test and P2P sessions no longer advance while clearing a local input that the queue rejected
 - fix: rollback on caught-up player disconnect when the spectator has caught up (fixes issue with desync detection)
 - fix: malformed input packets are now discarded with warnings instead of panicking when connection status lengths, start frames, compressed payloads, or decoded player input shapes are invalid
