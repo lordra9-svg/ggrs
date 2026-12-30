@@ -87,7 +87,7 @@ impl<T: Config> InputQueue<T> {
     /// Returns true if the queue has room for the fills and next input of a delay change.
     pub(crate) fn can_set_frame_delay(&self, delay: usize) -> bool {
         if self.last_added_frame == NULL_FRAME {
-            return true;
+            return delay <= MAX_INPUT_DELAY;
         }
         let effective_delay = self.effective_delay();
         if delay <= effective_delay {
@@ -325,7 +325,10 @@ impl<T: Config> InputQueue<T> {
             }
         };
 
-        let Some(input_frame) = input_frame.checked_add(self.frame_delay as i32) else {
+        let Ok(frame_delay) = i32::try_from(self.frame_delay) else {
+            return NULL_FRAME;
+        };
+        let Some(input_frame) = input_frame.checked_add(frame_delay) else {
             return NULL_FRAME;
         };
         //  This can occur when the frame delay has dropped since the last time we shoved a frame into the system. In this case, there's no room on the queue. Toss it.
@@ -501,6 +504,33 @@ mod input_queue_tests {
     fn test_oversized_frame_delay_drops_input_instead_of_panicking() {
         let mut queue = InputQueue::<TestConfig>::new();
         queue.set_frame_delay(usize::MAX);
+        assert_eq!(
+            queue.add_input(PlayerInput::new(0, TestInput { inp: 1 })),
+            NULL_FRAME
+        );
+    }
+
+    #[test]
+    fn test_unrepresentable_frame_delay_is_rejected_even_when_empty() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        assert!(!queue.can_set_frame_delay(MAX_INPUT_DELAY + 1));
+        assert!(!queue.can_set_frame_delay(i32::MAX as usize + 1));
+        assert!(queue.can_set_frame_delay(MAX_INPUT_DELAY));
+
+        queue.set_frame_delay(i32::MAX as usize + 1);
+        assert_eq!(
+            queue.add_input(PlayerInput::new(0, TestInput { inp: 1 })),
+            NULL_FRAME
+        );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn test_frame_delay_wrapping_to_small_positive_drops_input() {
+        // On 64-bit, a huge delay whose low 32 bits are small must not be
+        // truncated into a small positive i32 delay by a raw cast.
+        let mut queue = InputQueue::<TestConfig>::new();
+        queue.set_frame_delay((1usize << 32) + 1);
         assert_eq!(
             queue.add_input(PlayerInput::new(0, TestInput { inp: 1 })),
             NULL_FRAME

@@ -15,6 +15,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: malformed input packets with an invalid trailing input are discarded as a whole instead of applying their valid prefix and leaving received inputs unretained
 - fix: a sync-test `advance_frame()` call with missing local input returns `InvalidRequest` before pruning checksum history or scheduling rollback requests, so a rejected call leaves the session unchanged
 - fix: input delays larger than the circular input queue are rejected at session start and by `set_input_delay` instead of panicking while filling the queue
+- fix: input delays larger than the signed frame type are rejected even on an empty input queue and drop new inputs instead of truncating to a small positive delay
 - fix: negative or `NULL_FRAME` time-sync samples are ignored, so a missing frame cannot overwrite an unrelated slot in the rolling window
 - fix: UDP send and RTT timestamping no longer panic on serialization failure or a system clock set before the Unix epoch
 - fix: input packets whose decoded frame numbers would overflow `i32` are discarded instead of panicking the network loop
