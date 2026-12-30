@@ -33,6 +33,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: input packets that expand to more than the bounded pending-output window are discarded before processing
 - fix: RLE input streams are validated against a decoded-size limit before `bitfield_rle::decode`, preventing truncated-varint panics and attacker-chosen allocations
 - fix: a remote input rejected by the input queue no longer advances the peer connection status past data that was never stored
+- fix: an input rejected by the input queue for lack of space keeps its frame retryable instead of advancing the sequential marker and dropping the retried frame
 - fix: `confirmed_frame()` is capped at the session's current frame, so a peer-claimed future frame cannot skip un-simulated game state
 - fix: per-player input decoding is limited to the player byte slice, so a hostile length prefix cannot force a large allocation in a custom `Input` deserializer
 - fix: input compression uses a u32 length prefix, preventing silent truncation of large serialized inputs

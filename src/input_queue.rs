@@ -242,13 +242,18 @@ impl<T: Config> InputQueue<T> {
             // drop the input if not given sequentially
             return (NULL_FRAME, Vec::new());
         }
-        self.last_user_frame = input.frame;
-
         // Move the queue head to the correct point in preparation to input the frame into the queue.
-        let (new_frame, fills) = self.advance_queue_head(input.frame);
+        let (new_frame, fills, consumed) = self.advance_queue_head(input.frame);
         // if the frame is valid, then add the input
         if new_frame != NULL_FRAME {
             self.add_input_by_frame(input, new_frame);
+        }
+        // A late input dropped because the delay decreased is still consumed.
+        // An input rejected for lack of queue space was not stored, so keep the
+        // sequence marker where it was and allow the same frame to be retried
+        // once space frees up.
+        if consumed {
+            self.last_user_frame = input.frame;
         }
         (new_frame, fills)
     }
@@ -298,7 +303,10 @@ impl<T: Config> InputQueue<T> {
     }
 
     /// Advances the queue head to the next frame and either drops inputs or fills the queue if the input delay has changed since the last frame.
-    fn advance_queue_head(&mut self, input_frame: Frame) -> (Frame, Vec<PlayerInput<T::Input>>) {
+    fn advance_queue_head(
+        &mut self,
+        input_frame: Frame,
+    ) -> (Frame, Vec<PlayerInput<T::Input>>, bool) {
         let previous_position = Self::prev_pos(self.head);
 
         let mut expected_frame = if self.first_frame {
@@ -306,19 +314,19 @@ impl<T: Config> InputQueue<T> {
         } else {
             match self.inputs[previous_position].frame.checked_add(1) {
                 Some(frame) => frame,
-                None => return (NULL_FRAME, Vec::new()),
+                None => return (NULL_FRAME, Vec::new(), false),
             }
         };
 
         let Ok(frame_delay) = i32::try_from(self.frame_delay) else {
-            return (NULL_FRAME, Vec::new());
+            return (NULL_FRAME, Vec::new(), false);
         };
         let Some(input_frame) = input_frame.checked_add(frame_delay) else {
-            return (NULL_FRAME, Vec::new());
+            return (NULL_FRAME, Vec::new(), false);
         };
         //  This can occur when the frame delay has dropped since the last time we shoved a frame into the system. In this case, there's no room on the queue. Toss it.
         if expected_frame > input_frame {
-            return (NULL_FRAME, Vec::new());
+            return (NULL_FRAME, Vec::new(), true);
         }
 
         // This can occur when the frame delay has been increased since the last time we shoved a frame into the system.
@@ -329,7 +337,7 @@ impl<T: Config> InputQueue<T> {
         if gap >= INPUT_QUEUE_LENGTH as i32
             || self.length.saturating_add(gap as usize) >= INPUT_QUEUE_LENGTH
         {
-            return (NULL_FRAME, Vec::new());
+            return (NULL_FRAME, Vec::new(), false);
         }
         let mut fills = Vec::with_capacity(gap as usize);
         while expected_frame < input_frame {
@@ -346,7 +354,7 @@ impl<T: Config> InputQueue<T> {
                         .frame
                         .saturating_add(1)
         );
-        (input_frame, fills)
+        (input_frame, fills, true)
     }
 }
 
@@ -446,6 +454,28 @@ mod input_queue_tests {
         assert_eq!(frame, 5);
         assert!(fills.is_empty());
         assert_eq!(queue.last_added_frame, 5);
+    }
+
+    #[test]
+    fn test_input_rejected_for_space_stays_retryable() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        queue.set_frame_delay(MAX_INPUT_DELAY);
+        assert_eq!(
+            queue.add_input(PlayerInput::new(0, TestInput { inp: 1 })),
+            MAX_INPUT_DELAY as Frame
+        );
+        // The queue has no room for frame 1, so it is rejected.
+        assert_eq!(
+            queue.add_input(PlayerInput::new(1, TestInput { inp: 2 })),
+            NULL_FRAME
+        );
+        // With room again, retrying the same frame must succeed rather than
+        // being dropped as non-sequential.
+        queue.discard_confirmed_frames(queue.last_added_frame);
+        assert_eq!(
+            queue.add_input(PlayerInput::new(1, TestInput { inp: 2 })),
+            MAX_INPUT_DELAY as Frame + 1
+        );
     }
 
     #[test]
