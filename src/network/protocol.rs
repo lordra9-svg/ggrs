@@ -738,6 +738,92 @@ impl<T: Config> UdpProtocol<T> {
             return;
         }
 
+        // the peer encodes against the last input it knows we received, which directly precedes
+        // the encoded inputs, or against the blank input if it hasn't heard an ack yet
+        if body.base_frame != NULL_FRAME && body.base_frame != body.start_frame - 1 {
+            warn!(
+                "Discarding input packet starting at frame {} with invalid base frame {}",
+                body.start_frame, body.base_frame
+            );
+            return;
+        }
+        let decode_frame = body.base_frame;
+
+        // Validate and fully decode the packet before mutating any state (ack
+        // bookkeeping or connection status), so a malformed packet is discarded
+        // without side effects.
+        let Some(decode_inp) = self.recv_inputs.get(&decode_frame) else {
+            trace!(
+                "Discarding input packet starting at frame {} without decode reference frame {} (last received frame {})",
+                body.start_frame,
+                decode_frame,
+                self.last_recv_frame
+            );
+            return;
+        };
+
+        let recv_inputs = match decode(&decode_inp.bytes, &body.bytes) {
+            Ok(inputs) => inputs,
+            Err(e) => {
+                warn!("Failed to decode input packet, discarding: {e}");
+                return;
+            }
+        };
+
+        // The sender keeps at most PENDING_OUTPUT_SIZE inputs in flight.
+        // Reject packets that expand beyond that instead of processing an
+        // arbitrarily large decoded stream.
+        if recv_inputs.len() > PENDING_OUTPUT_SIZE {
+            warn!(
+                "Discarding input packet with {} decoded inputs; limit is {}",
+                recv_inputs.len(),
+                PENDING_OUTPUT_SIZE
+            );
+            return;
+        }
+
+        // Frame numbers are i32. Reject a packet whose decoded input count
+        // would overflow past i32::MAX instead of panicking in the loop.
+        let last_offset = i32::try_from(recv_inputs.len())
+            .unwrap_or(i32::MAX)
+            .saturating_sub(1);
+        if body.start_frame.checked_add(last_offset).is_none() {
+            warn!(
+                "Discarding input packet starting at frame {} with {} decoded inputs: frame overflow",
+                body.start_frame,
+                recv_inputs.len()
+            );
+            return;
+        }
+
+        // Decode every new input before applying any of them: a malformed
+        // trailing input must discard the whole packet instead of leaving a
+        // partial prefix in recv_inputs without running the retention below.
+        let mut decoded_inputs = Vec::with_capacity(recv_inputs.len());
+        for (i, inp) in recv_inputs.into_iter().enumerate() {
+            let inp_frame = body.start_frame + i as i32;
+            // skip inputs that we don't need
+            if inp_frame <= self.last_recv_frame {
+                continue;
+            }
+
+            let input_data = InputBytes {
+                frame: inp_frame,
+                bytes: inp,
+            };
+            let player_inputs = match input_data.to_player_inputs::<T>(self.handles.len()) {
+                Ok(inputs) => inputs,
+                Err(e) => {
+                    warn!("Discarding input packet for frame {inp_frame}: {e}");
+                    return;
+                }
+            };
+            decoded_inputs.push((input_data, player_inputs));
+        }
+
+        // The packet is valid; now apply its state changes.
+        self.running_last_input_recv = Instant::now();
+
         // drop pending outputs until the ack frame
         self.pop_pending_output(body.ack_frame);
 
@@ -760,117 +846,35 @@ impl<T: Config> UdpProtocol<T> {
             }
         }
 
-        // the peer encodes against the last input it knows we received, which directly precedes
-        // the encoded inputs, or against the blank input if it hasn't heard an ack yet
-        if body.base_frame != NULL_FRAME && body.base_frame != body.start_frame - 1 {
-            warn!(
-                "Discarding input packet starting at frame {} with invalid base frame {}",
-                body.start_frame, body.base_frame
-            );
-            return;
+        for (input_data, player_inputs) in decoded_inputs {
+            let inp_frame = input_data.frame;
+            self.recv_inputs.insert(inp_frame, input_data);
+            self.last_recv_frame = inp_frame;
+
+            for (i, player_input) in player_inputs.into_iter().enumerate() {
+                self.event_queue.push_back(Event::Input {
+                    input: player_input,
+                    player: self.handles[i],
+                });
+            }
         }
-        let decode_frame = body.base_frame;
 
-        // if we have the necessary input saved, we decode
-        if let Some(decode_inp) = self.recv_inputs.get(&decode_frame) {
-            self.running_last_input_recv = Instant::now();
+        // send an input ack
+        self.send_input_ack();
 
-            let recv_inputs = match decode(&decode_inp.bytes, &body.bytes) {
-                Ok(inputs) => inputs,
-                Err(e) => {
-                    warn!("Failed to decode input packet, discarding: {e}");
-                    return;
-                }
-            };
-
-            // The sender keeps at most PENDING_OUTPUT_SIZE inputs in flight.
-            // Reject packets that expand beyond that instead of processing an
-            // arbitrarily large decoded stream.
-            if recv_inputs.len() > PENDING_OUTPUT_SIZE {
-                warn!(
-                    "Discarding input packet with {} decoded inputs; limit is {}",
-                    recv_inputs.len(),
-                    PENDING_OUTPUT_SIZE
-                );
-                return;
-            }
-
-            // Frame numbers are i32. Reject a packet whose decoded input count
-            // would overflow past i32::MAX instead of panicking in the loop.
-            let last_offset = i32::try_from(recv_inputs.len())
-                .unwrap_or(i32::MAX)
-                .saturating_sub(1);
-            if body.start_frame.checked_add(last_offset).is_none() {
-                warn!(
-                    "Discarding input packet starting at frame {} with {} decoded inputs: frame overflow",
-                    body.start_frame,
-                    recv_inputs.len()
-                );
-                return;
-            }
-
-            // Decode every new input before applying any of them: a malformed
-            // trailing input must discard the whole packet instead of leaving a
-            // partial prefix in recv_inputs without running the retention below.
-            let mut decoded_inputs = Vec::with_capacity(recv_inputs.len());
-            for (i, inp) in recv_inputs.into_iter().enumerate() {
-                let inp_frame = body.start_frame + i as i32;
-                // skip inputs that we don't need
-                if inp_frame <= self.last_recv_frame {
-                    continue;
-                }
-
-                let input_data = InputBytes {
-                    frame: inp_frame,
-                    bytes: inp,
-                };
-                let player_inputs = match input_data.to_player_inputs::<T>(self.handles.len()) {
-                    Ok(inputs) => inputs,
-                    Err(e) => {
-                        warn!("Discarding input packet for frame {inp_frame}: {e}");
-                        return;
-                    }
-                };
-                decoded_inputs.push((input_data, player_inputs));
-            }
-
-            for (input_data, player_inputs) in decoded_inputs {
-                let inp_frame = input_data.frame;
-                self.recv_inputs.insert(inp_frame, input_data);
-                self.last_recv_frame = inp_frame;
-
-                for (i, player_input) in player_inputs.into_iter().enumerate() {
-                    self.event_queue.push_back(Event::Input {
-                        input: player_input,
-                        player: self.handles[i],
-                    });
-                }
-            }
-
-            // send an input ack
-            self.send_input_ack();
-
-            // the peer only moves its base frame forward, so older inputs are never needed again.
-            // A well-behaved peer never has more than PENDING_OUTPUT_SIZE inputs pending, which
-            // bounds what we keep even if it never advances its base frame. The blank input
-            // (NULL_FRAME) is always kept: a peer that has not heard our first ack resends from
-            // its first input encoded against the blank input, and that could happen after we
-            // have received more than PENDING_OUTPUT_SIZE frames from it.
-            let oldest_kept = std::cmp::max(
-                body.base_frame,
-                self.last_recv_frame
-                    .saturating_sub(PENDING_OUTPUT_SIZE as i32),
-            );
-            self.recv_inputs
-                .retain(|&k, _| k == NULL_FRAME || k >= oldest_kept);
-        } else {
-            trace!(
-                "Discarding input packet starting at frame {} without decode reference frame {} (last received frame {})",
-                body.start_frame,
-                decode_frame,
-                self.last_recv_frame
-            );
-        }
+        // the peer only moves its base frame forward, so older inputs are never needed again.
+        // A well-behaved peer never has more than PENDING_OUTPUT_SIZE inputs pending, which
+        // bounds what we keep even if it never advances its base frame. The blank input
+        // (NULL_FRAME) is always kept: a peer that has not heard our first ack resends from
+        // its first input encoded against the blank input, and that could happen after we
+        // have received more than PENDING_OUTPUT_SIZE frames from it.
+        let oldest_kept = std::cmp::max(
+            body.base_frame,
+            self.last_recv_frame
+                .saturating_sub(PENDING_OUTPUT_SIZE as i32),
+        );
+        self.recv_inputs
+            .retain(|&k, _| k == NULL_FRAME || k >= oldest_kept);
     }
 
     /// Upon receiving a `InputAck`, discard the oldest buffered input including the acked input.
@@ -1337,6 +1341,40 @@ mod protocol_tests {
 
         assert_eq!(protocol.last_recv_frame, NULL_FRAME);
         assert!(protocol.event_queue.is_empty());
+    }
+
+    #[test]
+    fn malformed_input_packet_does_not_advance_ack_or_connection_status() {
+        let mut protocol = running_protocol(vec![0], 1);
+        protocol.send_input_bytes(
+            InputBytes {
+                frame: 0,
+                bytes: test_input(0),
+            },
+            &[ConnectionStatus::default()],
+        );
+        assert_eq!(protocol.pending_output_len(), 1);
+
+        let blank = blank_input(&protocol);
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus {
+                disconnected: true,
+                last_frame: 99,
+            }],
+            disconnect_requested: false,
+            start_frame: 2,
+            ack_frame: 0,
+            base_frame: 0,
+            bytes: encode(&blank, [test_input(1)].iter()),
+        });
+
+        protocol.handle_message(&msg);
+
+        assert_eq!(protocol.pending_output_len(), 1);
+        assert_eq!(protocol.last_acked_input.frame, NULL_FRAME);
+        let status = protocol.peer_connect_status(0);
+        assert!(!status.disconnected);
+        assert_eq!(status.last_frame, NULL_FRAME);
     }
 
     #[test]
