@@ -4,7 +4,7 @@
 /// contain the bounded pending-output window, and inputs are small `Copy`
 /// values; this keeps a hostile run-length prefix from forcing a huge
 /// allocation.
-const MAX_DECODED_INPUT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_DECODED_INPUT_BYTES: usize = 1024 * 1024;
 
 /// Reads a varint and rejects truncated or overflowing encodings.
 fn read_varint(data: &[u8], offset: &mut usize) -> Option<u64> {

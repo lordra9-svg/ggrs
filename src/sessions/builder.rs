@@ -174,8 +174,9 @@ impl<T: Config> SessionBuilder<T> {
     ///
     /// Values above ~8 frames will produce noticeable input lag. In rollback mode, setting this
     /// higher than `max_prediction_window` is not recommended because inputs delayed beyond the
-    /// prediction window will stall the session. Values larger than the internal input queue are
-    /// rejected when the session starts.
+    /// prediction window will stall the session. Values larger than the internal input queue, or
+    /// values whose sum with the prediction window does not fit in the input queue, are rejected
+    /// when the session starts.
     pub fn with_input_delay(mut self, delay: usize) -> Self {
         self.input_delay = delay;
         self
@@ -341,6 +342,14 @@ impl<T: Config> SessionBuilder<T> {
                 ),
             });
         }
+        if self.input_delay.saturating_add(self.max_prediction) >= MAX_INPUT_DELAY {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Input delay {} plus maximum prediction window {} exceeds the input queue capacity.",
+                    self.input_delay, self.max_prediction
+                ),
+            });
+        }
         if let DesyncDetection::On { interval: 0 } = self.desync_detection {
             return Err(GgrsError::InvalidRequest {
                 info: "Desync detection interval must be higher than 0.".to_owned(),
@@ -442,6 +451,8 @@ impl<T: Config> SessionBuilder<T> {
     ///
     /// # Errors
     /// - Returns [`InvalidRequest`] if `check_distance` is greater than or equal to `max_prediction_window`.
+    /// - Returns [`InvalidRequest`] if `input_delay` plus `check_distance` is too large to fit
+    ///   in the input queue.
     /// - Returns [`InvalidRequest`] if sparse saving is enabled — synctest must save every frame
     ///   to compare checksums across the full check window, so sparse saving is incompatible.
     ///
@@ -459,6 +470,14 @@ impl<T: Config> SessionBuilder<T> {
                 info: format!(
                     "Input delay {} exceeds the maximum of {MAX_INPUT_DELAY} frames.",
                     self.input_delay
+                ),
+            });
+        }
+        if self.input_delay.saturating_add(self.check_dist) >= MAX_INPUT_DELAY {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Input delay {} and check distance {} exceed the input queue capacity.",
+                    self.input_delay, self.check_dist
                 ),
             });
         }

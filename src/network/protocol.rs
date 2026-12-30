@@ -1,7 +1,7 @@
 use bincode::Options as _;
 
 use crate::frame_info::PlayerInput;
-use crate::network::compression::{decode, encode};
+use crate::network::compression::{decode, encode, MAX_DECODED_INPUT_BYTES};
 use crate::network::messages::{
     ChecksumReport, ConnectionStatus, Input, InputAck, Message, MessageBody, MessageHeader,
     QualityReply, QualityReport, SyncReply, SyncRequest,
@@ -122,14 +122,16 @@ impl InputBytes {
             let start = p * size;
             let end = start + size;
             let player_byte_slice = &self.bytes[start..end];
-            // Preserve bincode's fixed-int wire format and trailing-byte
-            // behaviour, but bound decoding to the per-player slice so a
-            // hostile length prefix cannot force a large allocation inside a
-            // custom Input deserializer.
+            // Preserve bincode's fixed-int wire format and bound decoding to
+            // the player byte slice so a hostile length prefix cannot force a
+            // large allocation inside a custom Input deserializer. Require the
+            // input to consume the entire slice: otherwise a peer can pad a
+            // small input with trailing bytes that would be retained as a
+            // decode reference for later delta-encoded packets.
             let decoder = bincode::DefaultOptions::new()
                 .with_fixint_encoding()
                 .with_limit(player_byte_slice.len() as u64)
-                .allow_trailing_bytes();
+                .reject_trailing_bytes();
             let input: T::Input = decoder
                 .deserialize(player_byte_slice)
                 .map_err(|e| format!("failed to deserialize input for player {p}: {e}"))?;
@@ -534,6 +536,21 @@ impl<T: Config> UdpProtocol<T> {
             }
             return;
         }
+        // A single input whose length prefix plus payload exceeds the
+        // receiver's decoded-stream limit can never be delivered. Treat it the
+        // same way as overflowing the pending window: report one disconnect
+        // instead of queueing an input the peer is guaranteed to reject.
+        if 4usize.saturating_add(endpoint_data.bytes.len()) > MAX_DECODED_INPUT_BYTES {
+            warn!(
+                "Refusing to send input for frame {}: serialized size {} exceeds decoded input limit {}",
+                endpoint_data.frame, endpoint_data.bytes.len(), MAX_DECODED_INPUT_BYTES
+            );
+            if !self.disconnect_event_sent {
+                self.event_queue.push_back(Event::Disconnected);
+                self.disconnect_event_sent = true;
+            }
+            return;
+        }
 
         // register the input and advantages in the time sync layer
         self.time_sync_layer.advance_frame(
@@ -557,20 +574,47 @@ impl<T: Config> UdpProtocol<T> {
             body.start_frame = input.frame;
             body.base_frame = self.last_acked_input.frame;
 
-            // encode all pending inputs to a byte buffer
+            // Encode only the largest leading prefix whose inputs plus their
+            // 4-byte length prefixes fit in the receiver's decoded-stream
+            // limit. Remaining inputs stay pending until the earlier ones are
+            // acknowledged.
+            let mut selected_bytes = 0usize;
+            let mut selected_count = 0usize;
+            for pending in &self.pending_output {
+                let item_bytes = 4usize.saturating_add(pending.bytes.len());
+                let Some(next_total) = selected_bytes.checked_add(item_bytes) else {
+                    break;
+                };
+                if next_total > MAX_DECODED_INPUT_BYTES {
+                    break;
+                }
+                selected_bytes = next_total;
+                selected_count += 1;
+            }
+            if selected_count == 0 {
+                warn!(
+                    "Cannot encode any pending input: first input serialized size {} exceeds decoded input limit {}",
+                    4usize.saturating_add(input.bytes.len()),
+                    MAX_DECODED_INPUT_BYTES
+                );
+                if !self.disconnect_event_sent {
+                    self.event_queue.push_back(Event::Disconnected);
+                    self.disconnect_event_sent = true;
+                }
+                return;
+            }
+
             body.bytes = encode(
                 &self.last_acked_input.bytes,
-                self.pending_output.iter().map(|gi| &gi.bytes),
+                self.pending_output
+                    .iter()
+                    .take(selected_count)
+                    .map(|gi| &gi.bytes),
             );
             trace!(
-                "Encoded {} bytes from {} pending output(s) into {} bytes",
-                {
-                    let mut sum = 0;
-                    for gi in &self.pending_output {
-                        sum += gi.bytes.len();
-                    }
-                    sum
-                },
+                "Encoded {} bytes from {} of {} pending output(s) into {} bytes",
+                selected_bytes,
+                selected_count,
                 self.pending_output.len(),
                 body.bytes.len()
             );
@@ -901,6 +945,37 @@ impl<T: Config> UdpProtocol<T> {
     /// Upon receiving a `InputAck`, discard the oldest buffered input including the acked input.
     fn on_input_ack(&mut self, body: InputAck) {
         self.pop_pending_output(body.ack_frame);
+    }
+
+    /// Rewinds the last received input frame after the session could not store
+    /// it, so the peer keeps the rejected input pending and retransmits it.
+    /// Any queued acknowledgement is replaced with one for `last_accepted_frame`.
+    pub(crate) fn rewind_input_recv(&mut self, last_accepted_frame: Frame) {
+        if self.last_recv_frame <= last_accepted_frame {
+            return;
+        }
+        self.last_recv_frame = last_accepted_frame;
+        self.recv_inputs
+            .retain(|&frame, _| frame == NULL_FRAME || frame <= last_accepted_frame);
+        self.send_queue
+            .retain(|msg| !matches!(msg.body, MessageBody::InputAck(_)));
+        self.send_input_ack();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_received_frame(&self) -> Frame {
+        self.last_recv_frame
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_input_acks(&self) -> Vec<Frame> {
+        self.send_queue
+            .iter()
+            .filter_map(|msg| match &msg.body {
+                MessageBody::InputAck(body) => Some(body.ack_frame),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Upon receiving a `QualityReport`, update network stats and reply with a `QualityReply`.
@@ -1540,6 +1615,148 @@ mod protocol_tests {
         assert!(protocol.event_queue.is_empty());
         // Only the blank reference input for NULL_FRAME remains.
         assert_eq!(protocol.recv_inputs.len(), 1);
+    }
+
+    #[test]
+    fn input_packet_with_trailing_bytes_is_dropped() {
+        let mut protocol = running_protocol(vec![0], 1);
+        let blank = blank_input(&protocol);
+        // One valid input byte followed by padding that must not be retained as
+        // a decode reference for later packets.
+        let padded = vec![7_u8, 9_u8, 9_u8];
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus::default(); 1],
+            disconnect_requested: false,
+            start_frame: 0,
+            ack_frame: NULL_FRAME,
+            base_frame: NULL_FRAME,
+            bytes: encode(&blank, [padded].iter()),
+        });
+
+        protocol.handle_message(&msg);
+
+        assert_eq!(protocol.last_recv_frame, NULL_FRAME);
+        assert!(protocol.event_queue.is_empty());
+        assert_eq!(protocol.recv_inputs.len(), 1);
+    }
+
+    #[test]
+    fn pending_output_encodes_only_the_prefix_that_decodes_under_the_limit() {
+        let mut protocol = running_protocol(vec![0], 1);
+        let status = vec![ConnectionStatus::default()];
+        for frame in 0..64 {
+            protocol.send_input_bytes(
+                InputBytes {
+                    frame,
+                    bytes: vec![frame as u8; 20_000],
+                },
+                &status,
+            );
+        }
+        assert_eq!(protocol.pending_output_len(), 64);
+
+        let first_len = 52;
+        let input = match protocol.send_queue.back().map(|msg| &msg.body) {
+            Some(MessageBody::Input(input)) => input,
+            other => panic!("expected an input message, got {other:?}"),
+        };
+        assert_eq!(input.start_frame, 0);
+        let blank = InputBytes::zeroed::<TestConfig>(1).bytes;
+        let decoded = decode(&blank, &input.bytes).expect("decode bounded prefix");
+        assert_eq!(decoded.len(), first_len);
+        assert!(decoded.iter().all(|input| input.len() == 20_000));
+
+        // Acknowledging the prefix leaves the rest pending; the next resend is
+        // encoded against the acknowledged frame that the receiver retains.
+        let ack_frame = first_len as Frame - 1;
+        protocol.on_input_ack(InputAck { ack_frame });
+        assert_eq!(protocol.pending_output_len(), 64 - first_len);
+        protocol.send_pending_output(&status);
+        let input = match protocol.send_queue.back().map(|msg| &msg.body) {
+            Some(MessageBody::Input(input)) => input,
+            other => panic!("expected an input message, got {other:?}"),
+        };
+        assert_eq!(input.start_frame, first_len as Frame);
+        let reference = vec![ack_frame as u8; 20_000];
+        let decoded = decode(&reference, &input.bytes).expect("decode remaining inputs");
+        assert_eq!(decoded.len(), 64 - first_len);
+        assert!(decoded
+            .iter()
+            .enumerate()
+            .all(|(i, input)| input == &vec![(first_len + i) as u8; 20_000]));
+    }
+
+    #[test]
+    fn single_input_over_decoded_limit_is_not_queued() {
+        let mut protocol = running_protocol(vec![0], 1);
+        let status = vec![ConnectionStatus::default()];
+        protocol.send_input_bytes(
+            InputBytes {
+                frame: 0,
+                bytes: vec![0u8; MAX_DECODED_INPUT_BYTES],
+            },
+            &status,
+        );
+        protocol.send_input_bytes(
+            InputBytes {
+                frame: 0,
+                bytes: vec![0u8; MAX_DECODED_INPUT_BYTES],
+            },
+            &status,
+        );
+
+        assert_eq!(protocol.pending_output_len(), 0);
+        assert!(!protocol
+            .send_queue
+            .iter()
+            .any(|msg| matches!(msg.body, MessageBody::Input(_))));
+        assert_eq!(
+            protocol
+                .event_queue
+                .iter()
+                .filter(|event| matches!(event, Event::Disconnected))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn rewinding_received_inputs_replaces_the_ack_and_keeps_a_valid_reference() {
+        let mut protocol = running_protocol(vec![0], 1);
+        let blank = blank_input(&protocol);
+        let inputs: Vec<Vec<u8>> = (0..4).map(test_input).collect();
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus::default(); 1],
+            disconnect_requested: false,
+            start_frame: 0,
+            ack_frame: NULL_FRAME,
+            base_frame: NULL_FRAME,
+            bytes: encode(&blank, inputs.iter()),
+        });
+        protocol.handle_message(&msg);
+        assert_eq!(protocol.last_recv_frame, 3);
+        assert_eq!(protocol.queued_input_acks(), vec![3]);
+
+        protocol.rewind_input_recv(1);
+        assert_eq!(protocol.last_recv_frame, 1);
+        assert!(protocol.recv_inputs.contains_key(&NULL_FRAME));
+        assert!(protocol.recv_inputs.contains_key(&0));
+        assert!(protocol.recv_inputs.contains_key(&1));
+        assert!(!protocol.recv_inputs.contains_key(&2));
+        assert!(!protocol.recv_inputs.contains_key(&3));
+        assert_eq!(protocol.queued_input_acks(), vec![1]);
+
+        // The peer resends the rejected tail encoded against the accepted base.
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus::default(); 1],
+            disconnect_requested: false,
+            start_frame: 2,
+            ack_frame: NULL_FRAME,
+            base_frame: 1,
+            bytes: encode(&inputs[1], inputs[2..].iter()),
+        });
+        protocol.handle_message(&msg);
+        assert_eq!(protocol.last_recv_frame, 3);
     }
 
     #[test]

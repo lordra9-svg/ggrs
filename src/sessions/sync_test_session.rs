@@ -4,7 +4,7 @@ use crate::error::GgrsError;
 use crate::frame_info::PlayerInput;
 use crate::network::messages::ConnectionStatus;
 use crate::sync_layer::SyncLayer;
-use crate::{Config, Frame, GgrsRequest, PlayerHandle};
+use crate::{Config, Frame, GgrsRequest, PlayerHandle, NULL_FRAME};
 
 /// A session for verifying that your game logic is deterministic, without any network involvement.
 ///
@@ -122,6 +122,15 @@ impl<T: Config> SyncTestSession<T> {
                 info: "Missing local input while calling advance_frame().".to_owned(),
             });
         }
+        for (&handle, &input) in self.local_inputs.iter() {
+            if !self.sync_layer.can_store_local_input(handle, input) {
+                return Err(GgrsError::InvalidRequest {
+                    info: format!(
+                        "Local input for player {handle} does not fit in the input queue."
+                    ),
+                });
+            }
+        }
 
         let mut requests = Vec::new();
 
@@ -149,7 +158,13 @@ impl<T: Config> SyncTestSession<T> {
         // pass all inputs into the sync layer
         for (&handle, &input) in self.local_inputs.iter() {
             // send the input into the sync layer
-            self.sync_layer.add_local_input(handle, input);
+            if self.sync_layer.add_local_input(handle, input) == NULL_FRAME {
+                return Err(GgrsError::InvalidRequest {
+                    info: format!(
+                        "Local input for player {handle} does not fit in the input queue."
+                    ),
+                });
+            }
         }
         // clear local inputs after using them
         self.local_inputs.clear();
@@ -270,6 +285,40 @@ mod tests {
             if let GgrsRequest::SaveGameState { cell, frame } = request {
                 cell.save(frame, Some(()), Some(frame as u128));
             }
+        }
+    }
+
+    #[test]
+    fn rejected_local_input_does_not_advance_the_session() {
+        // Fill the queue so the next input cannot be stored.
+        let mut session = SyncTestSession::<TestConfig>::new(1, 8, 2, 127);
+        session.add_local_input(0, 0).unwrap();
+        let requests = session.advance_frame().unwrap();
+        fulfill(requests);
+        assert_eq!(session.current_frame(), 1);
+
+        session.add_local_input(0, 1).unwrap();
+        // The queue preflight rejects before any checksum or rollback work.
+        let result = session.advance_frame();
+        let Err(error) = result else {
+            panic!("an unstored local input must not silently advance");
+        };
+        assert!(matches!(error, GgrsError::InvalidRequest { .. }));
+        assert_eq!(session.current_frame(), 1);
+        assert_eq!(session.local_inputs.len(), 1);
+
+        // A configuration that fits the queue continues storing every input.
+        let delay = 124;
+        let check_distance = 2;
+        let mut session = SyncTestSession::<TestConfig>::new(1, 128, check_distance, delay);
+        for frame in 0..40 {
+            session.add_local_input(0, frame as u8).unwrap();
+            fulfill(session.advance_frame().unwrap());
+            assert_eq!(
+                session.sync_layer.last_added_frame(0),
+                frame + delay as i32,
+                "frame {frame} must be stored, not dropped"
+            );
         }
     }
 

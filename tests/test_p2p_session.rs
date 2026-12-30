@@ -388,6 +388,42 @@ fn test_max_prediction_beyond_frame_limit_is_rejected() {
 
 #[test]
 #[serial]
+fn test_input_delay_plus_prediction_window_beyond_queue_is_rejected() {
+    // Default prediction window is 8: delay 118 + 8 = 126 fits, delay 119 + 8 = 127 does not.
+    let socket = UdpNonBlockingSocket::bind_to_port(7784).unwrap();
+    let result = SessionBuilder::<StubConfig>::new()
+        .with_input_delay(119)
+        .add_player(PlayerType::Local, 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8885)), 1)
+        .unwrap()
+        .start_p2p_session(socket);
+    assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+
+    let socket = UdpNonBlockingSocket::bind_to_port(7785).unwrap();
+    assert!(SessionBuilder::<StubConfig>::new()
+        .with_input_delay(118)
+        .add_player(PlayerType::Local, 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8886)), 1)
+        .unwrap()
+        .start_p2p_session(socket)
+        .is_ok());
+}
+
+#[test]
+#[serial]
+fn test_set_input_delay_within_prediction_window_bound() {
+    let (mut sess1, _sess2) = stubs::make_p2p_sessions(7786, 8887);
+    assert!(matches!(
+        sess1.set_input_delay(0, 119),
+        Err(GgrsError::InvalidRequest { .. })
+    ));
+    assert!(sess1.set_input_delay(0, 118).is_ok());
+}
+
+#[test]
+#[serial]
 fn test_input_delay_beyond_queue_is_rejected() {
     let socket = UdpNonBlockingSocket::bind_to_port(7780).unwrap();
     let error = match SessionBuilder::<StubConfig>::new()

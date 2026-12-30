@@ -268,6 +268,28 @@ impl<T: Config> SyncLayer<T> {
         self.add_local_input_with_fills(player_handle, input).0
     }
 
+    /// Returns true if the local input queue for `player_handle` would store the input
+    /// instead of rejecting it.
+    pub(crate) fn can_store_local_input(
+        &self,
+        player_handle: PlayerHandle,
+        input: PlayerInput<T::Input>,
+    ) -> bool {
+        assert!(player_handle < self.num_players as PlayerHandle);
+        self.input_queues[player_handle].can_store_input(input.frame)
+    }
+
+    /// Returns true if the local input queue for `player_handle` would store or
+    /// intentionally consume the input instead of rejecting it.
+    pub(crate) fn can_commit_local_input(
+        &self,
+        player_handle: PlayerHandle,
+        input: PlayerInput<T::Input>,
+    ) -> bool {
+        assert!(player_handle < self.num_players as PlayerHandle);
+        self.input_queues[player_handle].can_commit_input(input.frame)
+    }
+
     /// Adds a local input and returns the frame it landed on along with any delay-gap fill
     /// inputs that were committed ahead of it.
     pub(crate) fn add_local_input_with_fills(

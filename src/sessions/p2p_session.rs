@@ -380,6 +380,22 @@ impl<T: Config> P2PSession<T> {
                 });
             }
         }
+        // Preflight every local queue before committing any input or changing
+        // any session state, so a tick never partially applies local inputs or
+        // advances with an input that was not stored.
+        for handle in self.player_reg.local_player_handles() {
+            let input = *self
+                .pending_local_inputs
+                .get(&handle)
+                .expect("local input presence was checked above");
+            if !self.sync_layer.can_commit_local_input(handle, input) {
+                return Err(GgrsError::InvalidRequest {
+                    info: format!(
+                        "Local input for handle {handle} does not fit in the input queue."
+                    ),
+                });
+            }
+        }
 
         /*
          *  DESYNC DETECTION
@@ -611,6 +627,14 @@ impl<T: Config> P2PSession<T> {
                     return Err(GgrsError::InvalidRequest {
                         info: format!(
                             "Input delay {delay} exceeds the maximum of {MAX_INPUT_DELAY} frames."
+                        ),
+                    });
+                }
+                if delay.saturating_add(self.max_prediction) >= MAX_INPUT_DELAY {
+                    return Err(GgrsError::InvalidRequest {
+                        info: format!(
+                            "Input delay {delay} plus maximum prediction window {} exceeds the input queue capacity.",
+                            self.max_prediction
                         ),
                     });
                 }
@@ -1020,10 +1044,23 @@ impl<T: Config> P2PSession<T> {
         confirmed_frame: Frame,
         requests: &mut Vec<GgrsRequest<T>>,
     ) {
-        let first_incorrect = self
-            .sync_layer
-            .check_simulation_consistency(self.disconnect_frame);
+        let real_incorrect = self.sync_layer.check_simulation_consistency(NULL_FRAME);
+        let mut first_incorrect = match (self.disconnect_frame, real_incorrect) {
+            (NULL_FRAME, other) | (other, NULL_FRAME) => other,
+            (disconnect, real) => std::cmp::min(disconnect, real),
+        };
         if first_incorrect != NULL_FRAME {
+            if self.rollback_target(first_incorrect).is_none()
+                && real_incorrect != NULL_FRAME
+                && real_incorrect != first_incorrect
+                && self.rollback_target(real_incorrect).is_some()
+            {
+                // A stale disconnect frame (for example one older than the last
+                // confirmed frame) cannot be rolled back to. It must not mask a
+                // real misprediction from a connected peer that can still be
+                // corrected by rolling back to the later frame.
+                first_incorrect = real_incorrect;
+            }
             self.adjust_gamestate(first_incorrect, confirmed_frame, requests);
             self.disconnect_frame = NULL_FRAME;
         }
@@ -1036,12 +1073,9 @@ impl<T: Config> P2PSession<T> {
         }
     }
 
-    fn adjust_gamestate(
-        &mut self,
-        first_incorrect: Frame,
-        min_confirmed: Frame,
-        requests: &mut Vec<GgrsRequest<T>>,
-    ) {
+    /// Returns the frame a rollback for `first_incorrect` would load, or `None` when no
+    /// loadable state exists for it.
+    fn rollback_target(&self, first_incorrect: Frame) -> Option<Frame> {
         let current_frame = self.sync_layer.current_frame();
         // determine the frame to load
         let frame_to_load = if self.sparse_saving {
@@ -1072,15 +1106,33 @@ impl<T: Config> P2PSession<T> {
             || frame_to_load < oldest_with_inputs
             || frame_to_load > first_incorrect
         {
+            return None;
+        }
+        Some(frame_to_load)
+    }
+
+    fn adjust_gamestate(
+        &mut self,
+        first_incorrect: Frame,
+        min_confirmed: Frame,
+        requests: &mut Vec<GgrsRequest<T>>,
+    ) {
+        let current_frame = self.sync_layer.current_frame();
+        let Some(frame_to_load) = self.rollback_target(first_incorrect) else {
+            let attempted = if self.sparse_saving {
+                self.sync_layer.last_saved_frame()
+            } else {
+                first_incorrect
+            };
             debug!(
-                "Skipping rollback to frame {frame_to_load} (current frame {current_frame}, first incorrect {first_incorrect})"
+                "Skipping rollback to frame {attempted} (current frame {current_frame}, first incorrect {first_incorrect})"
             );
             // The incorrect prediction can no longer be corrected; clear the
             // stale prediction state so later input() and confirmed-frame
             // bookkeeping do not panic on a frame outside the rollback window.
             self.sync_layer.reset_prediction();
             return;
-        }
+        };
 
         // we should always load a frame that is before or exactly the first incorrect frame
         assert!(frame_to_load <= first_incorrect);
@@ -1380,7 +1432,13 @@ impl<T: Config> P2PSession<T> {
                     // Add the input first. If the queue rejects it (for
                     // example, a frame too far ahead to fit), do not advance
                     // the peer's connection status past data we never stored.
+                    // Tell the protocol to rewind its acknowledgement so the
+                    // sender keeps the rejected input pending and resends it.
+                    let last_accepted = self.local_connect_status[player].last_frame;
                     if self.sync_layer.add_remote_input(player, input) == NULL_FRAME {
+                        if let Some(endpoint) = self.player_reg.remotes.get_mut(&addr) {
+                            endpoint.rewind_input_recv(last_accepted);
+                        }
                         warn!(
                             "Ignoring remote input for frame {} that was rejected by the queue",
                             input.frame
@@ -1882,8 +1940,230 @@ mod tests {
     }
 
     #[test]
+    fn rejected_local_input_does_not_advance_or_clear_pending_input() {
+        let mut players = PlayerRegistry::new();
+        players.handles.insert(0, PlayerType::Local);
+        let mut session = P2PSession::<TestConfig>::new(
+            1,
+            8,
+            Box::new(NoopSocket),
+            players,
+            false,
+            DesyncDetection::Off,
+            127,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        session.state = SessionState::Running;
+        session.add_local_input(0, 0).unwrap();
+        let requests = session.advance_frame().unwrap();
+        assert!(matches!(
+            requests.last(),
+            Some(GgrsRequest::AdvanceFrame { .. })
+        ));
+        assert_eq!(session.current_frame(), 1);
+
+        session.add_local_input(0, 1).unwrap();
+        let result = session.advance_frame();
+        let Err(error) = result else {
+            panic!("an unstored local input must not advance the session");
+        };
+        assert!(matches!(error, GgrsError::InvalidRequest { .. }));
+        assert_eq!(session.current_frame(), 1);
+        assert_eq!(session.pending_local_inputs.len(), 1);
+        assert_eq!(session.pending_local_inputs.get(&0).unwrap().frame, 1);
+        assert_eq!(session.sync_layer.last_added_frame(0), 127);
+    }
+
+    #[test]
+    fn rejected_remote_input_rewinds_protocol_acknowledgement() {
+        use crate::network::compression::encode;
+        use crate::network::messages::{ConnectionStatus, Input, MessageBody, MessageHeader};
+        use crate::network::protocol::UdpProtocol;
+
+        let addr: SocketAddr = "127.0.0.1:12346".parse().unwrap();
+        let mut players = PlayerRegistry::new();
+        players.handles.insert(0, PlayerType::Local);
+        players.handles.insert(1, PlayerType::Remote(addr));
+        let mut endpoint = UdpProtocol::<TestConfig>::new(
+            vec![1],
+            addr,
+            2,
+            1,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+            60,
+            DesyncDetection::Off,
+        );
+        let blank = bincode::serialize(&0u8).unwrap();
+        let encoded_input = bincode::serialize(&99u8).unwrap();
+        let msg = Message {
+            header: MessageHeader { magic: 0 },
+            body: MessageBody::Input(Input {
+                peer_connect_status: vec![ConnectionStatus::default(); 2],
+                disconnect_requested: false,
+                start_frame: 128,
+                ack_frame: NULL_FRAME,
+                base_frame: NULL_FRAME,
+                bytes: encode(&blank, [encoded_input].iter()),
+            }),
+        };
+        endpoint.handle_message(&msg);
+        assert_eq!(endpoint.last_received_frame(), 128);
+        assert_eq!(endpoint.queued_input_acks(), vec![128]);
+        players.remotes.insert(addr, endpoint);
+
+        let mut session = P2PSession::<TestConfig>::new(
+            2,
+            8,
+            Box::new(NoopSocket),
+            players,
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        for frame in 0..128 {
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_remote_input(1, PlayerInput::new(frame, frame as u8)),
+                frame
+            );
+        }
+        session.local_connect_status[1].last_frame = 127;
+
+        // The queue is full, so the session rejects frame 128. The protocol
+        // must lower its acknowledgement instead of acking the rejected frame.
+        session.handle_event(
+            Event::Input {
+                input: PlayerInput::new(128, 99),
+                player: 1,
+            },
+            vec![1],
+            addr,
+        );
+        assert_eq!(session.local_connect_status[1].last_frame, 127);
+        let endpoint = session.player_reg.remotes.get(&addr).unwrap();
+        assert_eq!(endpoint.last_received_frame(), 127);
+        assert_eq!(endpoint.queued_input_acks(), vec![127]);
+    }
+
+    #[test]
+    fn stale_disconnect_does_not_hide_connected_peer_misprediction() {
+        for sparse_saving in [false, true] {
+            let mut session = P2PSession::<TestConfig>::new(
+                3,
+                8,
+                Box::new(NoopSocket),
+                PlayerRegistry::new(),
+                sparse_saving,
+                DesyncDetection::Off,
+                0,
+                60,
+                false,
+                Duration::from_millis(2000),
+                Duration::from_millis(500),
+            );
+            for frame in 0..12 {
+                // Players 0 and 1 have inputs for every frame. Player 2 is
+                // predicted for frames 10 and 11, then receives mismatching
+                // inputs.
+                assert_eq!(
+                    session
+                        .sync_layer
+                        .add_remote_input(0, PlayerInput::new(frame, frame as u8)),
+                    frame
+                );
+                assert_eq!(
+                    session
+                        .sync_layer
+                        .add_remote_input(1, PlayerInput::new(frame, frame as u8)),
+                    frame
+                );
+                if frame < 10 {
+                    assert_eq!(
+                        session
+                            .sync_layer
+                            .add_remote_input(2, PlayerInput::new(frame, frame as u8)),
+                        frame
+                    );
+                }
+                if frame < 10 {
+                    let _ = session
+                        .sync_layer
+                        .synchronized_inputs(&session.local_connect_status);
+                } else if frame == 10 {
+                    // Predict frame 10 for player 2, then record a mismatch.
+                    let _ = session
+                        .sync_layer
+                        .synchronized_inputs(&session.local_connect_status);
+                    assert_eq!(
+                        session
+                            .sync_layer
+                            .add_remote_input(2, PlayerInput::new(frame, 99u8)),
+                        frame
+                    );
+                } else {
+                    assert_eq!(
+                        session
+                            .sync_layer
+                            .add_remote_input(2, PlayerInput::new(frame, frame as u8)),
+                        frame
+                    );
+                }
+                if !sparse_saving || frame == 9 {
+                    let req = session.sync_layer.save_current_state();
+                    if let GgrsRequest::SaveGameState { cell, frame } = req {
+                        cell.save(frame, Some(()), None);
+                    }
+                }
+                session.sync_layer.advance_frame();
+            }
+            assert_eq!(session.sync_layer.current_frame(), 12);
+            assert_eq!(
+                session.sync_layer.last_saved_frame(),
+                if sparse_saving { 9 } else { 11 }
+            );
+            session
+                .sync_layer
+                .set_last_confirmed_frame(8, sparse_saving);
+            assert_ne!(
+                session.sync_layer.check_simulation_consistency(NULL_FRAME),
+                NULL_FRAME
+            );
+
+            // A stale disconnect at frame 2 would roll back before the
+            // confirmed inputs, but must not hide the real mismatch at 10.
+            session.disconnect_frame = 3;
+            let mut requests = Vec::new();
+            session.handle_rollback_and_save(8, &mut requests);
+            let loaded = requests.iter().find_map(|request| match request {
+                GgrsRequest::LoadGameState { frame, .. } => Some(*frame),
+                _ => None,
+            });
+            assert_eq!(
+                loaded,
+                Some(if sparse_saving { 9 } else { 10 }),
+                "sparse_saving={sparse_saving}"
+            );
+            assert_eq!(session.disconnect_frame, NULL_FRAME);
+            assert_eq!(
+                session.sync_layer.check_simulation_consistency(NULL_FRAME),
+                NULL_FRAME
+            );
+        }
+    }
+
+    #[test]
     fn spectator_streaming_stops_at_frame_limit() {
         let mut session = session();
+        session.late_spectators = true;
         session.next_spectator_frame = Frame::MAX;
         session.send_confirmed_inputs_to_spectators(Frame::MAX);
         assert_eq!(session.next_spectator_frame, Frame::MAX);

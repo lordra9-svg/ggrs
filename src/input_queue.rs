@@ -9,6 +9,13 @@ const INPUT_QUEUE_LENGTH: usize = 128;
 /// larger values would otherwise panic while filling the queue.
 pub(crate) const MAX_INPUT_DELAY: usize = INPUT_QUEUE_LENGTH - 1;
 
+enum InputEvaluation {
+    Stored,
+    Consumed,
+    AlreadyConsumed,
+    Rejected,
+}
+
 /// `InputQueue` handles inputs for a single player and saves them in a circular array. Valid Inputs are between `head` and `tail`.
 #[derive(Debug, Clone)]
 pub(crate) struct InputQueue<T>
@@ -256,6 +263,58 @@ impl<T: Config> InputQueue<T> {
             self.last_user_frame = input.frame;
         }
         (new_frame, fills)
+    }
+
+    fn evaluate_input(&self, input_frame: Frame) -> InputEvaluation {
+        // The same frame may be submitted again while the session is waiting
+        // (for example at the prediction threshold); the earlier submission is
+        // already conserved, so this is a harmless repeat rather than a
+        // rejection.
+        if self.last_user_frame == input_frame {
+            return InputEvaluation::AlreadyConsumed;
+        }
+        if self.last_user_frame != NULL_FRAME
+            && self.last_user_frame.checked_add(1) != Some(input_frame)
+        {
+            return InputEvaluation::Rejected;
+        }
+        let previous_position = Self::prev_pos(self.head);
+        let expected_frame = if self.first_frame {
+            0
+        } else {
+            match self.inputs[previous_position].frame.checked_add(1) {
+                Some(frame) => frame,
+                None => return InputEvaluation::Rejected,
+            }
+        };
+        let Ok(frame_delay) = i32::try_from(self.frame_delay) else {
+            return InputEvaluation::Rejected;
+        };
+        let Some(stored_frame) = input_frame.checked_add(frame_delay) else {
+            return InputEvaluation::Rejected;
+        };
+        if expected_frame > stored_frame {
+            return InputEvaluation::Consumed;
+        }
+        let gap = stored_frame - expected_frame;
+        if gap >= INPUT_QUEUE_LENGTH as i32
+            || self.length.saturating_add(gap as usize) >= INPUT_QUEUE_LENGTH
+        {
+            return InputEvaluation::Rejected;
+        }
+        InputEvaluation::Stored
+    }
+
+    /// Returns true if `add_input` would store the given raw input frame rather than
+    /// rejecting it or dropping it as a consumed delay-decrease input.
+    pub(crate) fn can_store_input(&self, input_frame: Frame) -> bool {
+        matches!(self.evaluate_input(input_frame), InputEvaluation::Stored)
+    }
+
+    /// Returns true if `add_input` would either store or intentionally consume the
+    /// input (for example when the delay was decreased), rather than rejecting it.
+    pub(crate) fn can_commit_input(&self, input_frame: Frame) -> bool {
+        !matches!(self.evaluate_input(input_frame), InputEvaluation::Rejected)
     }
 
     /// Adds an input frame to the queue at the given frame number. If there are predicted inputs, we will check those and mark them as incorrect, if necessary.
