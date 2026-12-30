@@ -589,7 +589,8 @@ impl<T: Config> P2PSession<T> {
     /// Changes the input delay for a local player. This can be called at any point during a session.
     ///
     /// When decreasing delay, inputs that fall inside the now-removed frames are dropped.
-    /// When increasing delay, the last known input is replicated to fill the created gap.
+    /// When increasing delay, the last known input is replicated to fill the created gap when the
+    /// next input is added, so changing the delay again before then replaces the pending gap.
     /// Delays larger than the internal input queue are rejected, as is a delay increase whose
     /// gap-fill inputs plus next input cannot fit alongside the already queued inputs.
     ///
@@ -620,17 +621,7 @@ impl<T: Config> P2PSession<T> {
                         ),
                     });
                 }
-                let fills = self.sync_layer.set_frame_delay(player_handle, delay);
-
-                // When delay increases, the InputQueue silently replicates the last input to fill
-                // the gap. Send those fill inputs to remote peers so they see consecutive frames.
-                for fill_input in fills {
-                    if fill_input.frame != NULL_FRAME {
-                        self.local_connect_status[player_handle].last_frame = fill_input.frame;
-                        self.queue_outgoing_local_input(player_handle, fill_input);
-                    }
-                }
-                self.send_ready_outgoing_inputs_to_remotes();
+                self.sync_layer.set_frame_delay(player_handle, delay);
 
                 Ok(())
             }
@@ -755,7 +746,15 @@ impl<T: Config> P2PSession<T> {
                 .pending_local_inputs
                 .get(&handle)
                 .expect("Missing local input while calling advance_frame().");
-            let actual_frame = self.sync_layer.add_local_input(handle, player_input);
+            let (actual_frame, fills) = self
+                .sync_layer
+                .add_local_input_with_fills(handle, player_input);
+            for fill_input in fills {
+                if fill_input.frame != NULL_FRAME {
+                    self.local_connect_status[handle].last_frame = fill_input.frame;
+                    self.queue_outgoing_local_input(handle, fill_input);
+                }
+            }
             if actual_frame != NULL_FRAME {
                 let queued_input = PlayerInput::new(actual_frame, player_input.input);
                 self.local_connect_status[handle].last_frame = queued_input.frame;

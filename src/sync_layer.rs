@@ -218,13 +218,9 @@ impl<T: Config> SyncLayer<T> {
         self.input_queues[player_handle].can_set_frame_delay(delay)
     }
 
-    pub(crate) fn set_frame_delay(
-        &mut self,
-        player_handle: PlayerHandle,
-        delay: usize,
-    ) -> Vec<PlayerInput<T::Input>> {
+    pub(crate) fn set_frame_delay(&mut self, player_handle: PlayerHandle, delay: usize) {
         assert!(player_handle < self.num_players as PlayerHandle);
-        self.input_queues[player_handle].set_frame_delay(delay)
+        self.input_queues[player_handle].set_frame_delay(delay);
     }
 
     pub(crate) fn reset_prediction(&mut self) {
@@ -269,9 +265,19 @@ impl<T: Config> SyncLayer<T> {
         player_handle: PlayerHandle,
         input: PlayerInput<T::Input>,
     ) -> Frame {
+        self.add_local_input_with_fills(player_handle, input).0
+    }
+
+    /// Adds a local input and returns the frame it landed on along with any delay-gap fill
+    /// inputs that were committed ahead of it.
+    pub(crate) fn add_local_input_with_fills(
+        &mut self,
+        player_handle: PlayerHandle,
+        input: PlayerInput<T::Input>,
+    ) -> (Frame, Vec<PlayerInput<T::Input>>) {
         // The input provided should match the current frame, we account for input delay later
         assert_eq!(input.frame, self.current_frame);
-        self.input_queues[player_handle].add_input(input)
+        self.input_queues[player_handle].add_input_with_fills(input)
     }
 
     /// Adds remote input to the corresponding input queue.

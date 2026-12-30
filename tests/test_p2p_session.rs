@@ -594,6 +594,59 @@ fn test_input_delay_change_with_multiple_local_players() -> Result<(), GgrsError
     Ok(())
 }
 
+#[test]
+#[serial]
+fn test_delay_increase_then_decrease_does_not_desync() -> Result<(), GgrsError> {
+    // Increasing the input delay and then decreasing it again before the next
+    // input used to send gap-fill frames to peers that the local input queue
+    // never committed, so the peer rejected the next real inputs and diverged.
+    let (mut sess1, mut sess2) = stubs::make_p2p_sessions(7791, 7792);
+    stubs::sync_p2p_sessions(&mut sess1, &mut sess2);
+
+    let mut stub1 = stubs::GameStub::new();
+    let mut stub2 = stubs::GameStub::new();
+
+    for i in 0..5u32 {
+        sess1.poll_remote_clients();
+        sess2.poll_remote_clients();
+        sess1.add_local_input(0, StubInput { inp: i }).unwrap();
+        sess2.add_local_input(1, StubInput { inp: i }).unwrap();
+        stub1.handle_requests(sess1.advance_frame().unwrap());
+        stub2.handle_requests(sess2.advance_frame().unwrap());
+    }
+
+    // Increase then decrease the delay before the next input.
+    sess1.set_input_delay(0, 4).unwrap();
+    sess1.set_input_delay(0, 0).unwrap();
+
+    for i in 5..20u32 {
+        sess1.poll_remote_clients();
+        sess2.poll_remote_clients();
+        sess1.add_local_input(0, StubInput { inp: i }).unwrap();
+        sess2.add_local_input(1, StubInput { inp: i }).unwrap();
+        stub1.handle_requests(sess1.advance_frame().unwrap());
+        stub2.handle_requests(sess2.advance_frame().unwrap());
+    }
+
+    // Follow with steady inputs so the divergence accumulates deterministically.
+    for _ in 0..20u32 {
+        sess1.poll_remote_clients();
+        sess2.poll_remote_clients();
+        sess1.add_local_input(0, StubInput { inp: 0 }).unwrap();
+        sess2.add_local_input(1, StubInput { inp: 0 }).unwrap();
+        stub1.handle_requests(sess1.advance_frame().unwrap());
+        stub2.handle_requests(sess2.advance_frame().unwrap());
+    }
+
+    assert_eq!(stub1.gs.frame, stub2.gs.frame);
+    assert_eq!(
+        stub1.gs.state, stub2.gs.state,
+        "inputs diverged after delay change"
+    );
+
+    Ok(())
+}
+
 // ── Builder validation ────────────────────────────────────────────────────────
 
 #[test]

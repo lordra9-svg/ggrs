@@ -106,34 +106,10 @@ impl<T: Config> InputQueue<T> {
         self.length.saturating_add(fill_count as usize) < INPUT_QUEUE_LENGTH
     }
 
-    /// Changes the frame delay and returns any fill inputs that were implicitly added to bridge the
-    /// gap. The caller is responsible for sending these to remote peers so they see consecutive
-    /// frame numbers.
-    pub(crate) fn set_frame_delay(&mut self, delay: usize) -> Vec<PlayerInput<T::Input>> {
-        let effective_delay = if self.last_added_frame == NULL_FRAME {
-            0
-        } else {
-            self.effective_delay()
-        };
+    /// Changes the frame delay. Any gap-fill inputs this creates are only committed when the
+    /// next input is added, so changing the delay again before then replaces the pending fill.
+    pub(crate) fn set_frame_delay(&mut self, delay: usize) {
         self.frame_delay = delay;
-
-        if delay <= effective_delay || self.last_added_frame == NULL_FRAME {
-            return Vec::new();
-        }
-
-        let Ok(fill_count) = i32::try_from(delay - effective_delay) else {
-            return Vec::new();
-        };
-        let Some(fill_start) = self.last_added_frame.checked_add(1) else {
-            return Vec::new();
-        };
-        if fill_start.checked_add(fill_count - 1).is_none() {
-            return Vec::new();
-        }
-        let last_input = self.inputs[Self::prev_pos(self.head)];
-        (0..fill_count)
-            .map(|i| PlayerInput::new(fill_start + i, last_input.input))
-            .collect()
     }
 
     pub(crate) fn reset_prediction(&mut self) {
@@ -248,6 +224,15 @@ impl<T: Config> InputQueue<T> {
 
     /// Adds an input frame to the queue. Will consider the set frame delay.
     pub(crate) fn add_input(&mut self, input: PlayerInput<T::Input>) -> Frame {
+        self.add_input_with_fills(input).0
+    }
+
+    /// Adds an input frame to the queue and returns the frame it landed on together with any
+    /// gap-fill frames that were committed ahead of it to bridge a delay increase.
+    pub(crate) fn add_input_with_fills(
+        &mut self,
+        input: PlayerInput<T::Input>,
+    ) -> (Frame, Vec<PlayerInput<T::Input>>) {
         // Verify that inputs are passed in sequentially by the user. We compare against the raw
         // user frame (before delay is applied) so that changing frame_delay mid-session does not
         // break the sequential check.
@@ -255,17 +240,17 @@ impl<T: Config> InputQueue<T> {
             && self.last_user_frame.checked_add(1) != Some(input.frame)
         {
             // drop the input if not given sequentially
-            return NULL_FRAME;
+            return (NULL_FRAME, Vec::new());
         }
         self.last_user_frame = input.frame;
 
         // Move the queue head to the correct point in preparation to input the frame into the queue.
-        let new_frame = self.advance_queue_head(input.frame);
+        let (new_frame, fills) = self.advance_queue_head(input.frame);
         // if the frame is valid, then add the input
         if new_frame != NULL_FRAME {
             self.add_input_by_frame(input, new_frame);
         }
-        new_frame
+        (new_frame, fills)
     }
 
     /// Adds an input frame to the queue at the given frame number. If there are predicted inputs, we will check those and mark them as incorrect, if necessary.
@@ -313,7 +298,7 @@ impl<T: Config> InputQueue<T> {
     }
 
     /// Advances the queue head to the next frame and either drops inputs or fills the queue if the input delay has changed since the last frame.
-    fn advance_queue_head(&mut self, input_frame: Frame) -> Frame {
+    fn advance_queue_head(&mut self, input_frame: Frame) -> (Frame, Vec<PlayerInput<T::Input>>) {
         let previous_position = Self::prev_pos(self.head);
 
         let mut expected_frame = if self.first_frame {
@@ -321,19 +306,19 @@ impl<T: Config> InputQueue<T> {
         } else {
             match self.inputs[previous_position].frame.checked_add(1) {
                 Some(frame) => frame,
-                None => return NULL_FRAME,
+                None => return (NULL_FRAME, Vec::new()),
             }
         };
 
         let Ok(frame_delay) = i32::try_from(self.frame_delay) else {
-            return NULL_FRAME;
+            return (NULL_FRAME, Vec::new());
         };
         let Some(input_frame) = input_frame.checked_add(frame_delay) else {
-            return NULL_FRAME;
+            return (NULL_FRAME, Vec::new());
         };
         //  This can occur when the frame delay has dropped since the last time we shoved a frame into the system. In this case, there's no room on the queue. Toss it.
         if expected_frame > input_frame {
-            return NULL_FRAME;
+            return (NULL_FRAME, Vec::new());
         }
 
         // This can occur when the frame delay has been increased since the last time we shoved a frame into the system.
@@ -344,10 +329,12 @@ impl<T: Config> InputQueue<T> {
         if gap >= INPUT_QUEUE_LENGTH as i32
             || self.length.saturating_add(gap as usize) >= INPUT_QUEUE_LENGTH
         {
-            return NULL_FRAME;
+            return (NULL_FRAME, Vec::new());
         }
+        let mut fills = Vec::with_capacity(gap as usize);
         while expected_frame < input_frame {
             let input_to_replicate = self.inputs[previous_position];
+            fills.push(PlayerInput::new(expected_frame, input_to_replicate.input));
             self.add_input_by_frame(input_to_replicate, expected_frame);
             expected_frame += 1;
         }
@@ -359,7 +346,7 @@ impl<T: Config> InputQueue<T> {
                         .frame
                         .saturating_add(1)
         );
-        input_frame
+        (input_frame, fills)
     }
 }
 
@@ -440,7 +427,25 @@ mod input_queue_tests {
         // still have delay 0 and a delay of 127 needs 127 fill slots.
         assert!(!queue.can_set_frame_delay(127));
         assert!(queue.can_set_frame_delay(117));
-        assert_eq!(queue.set_frame_delay(117).len(), 117);
+        queue.set_frame_delay(117);
+        let (frame, fills) =
+            queue.add_input_with_fills(PlayerInput::new(10, TestInput { inp: 10 }));
+        assert_eq!(frame, 127);
+        assert_eq!(fills.len(), 117);
+    }
+
+    #[test]
+    fn test_increase_then_decrease_delay_commits_no_fills() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        for frame in 0..5 {
+            queue.add_input(PlayerInput::new(frame, TestInput { inp: frame as u8 }));
+        }
+        queue.set_frame_delay(4);
+        queue.set_frame_delay(0);
+        let (frame, fills) = queue.add_input_with_fills(PlayerInput::new(5, TestInput { inp: 5 }));
+        assert_eq!(frame, 5);
+        assert!(fills.is_empty());
+        assert_eq!(queue.last_added_frame, 5);
     }
 
     #[test]
@@ -464,10 +469,14 @@ mod input_queue_tests {
     #[test]
     fn test_frame_delay_change_at_frame_limit_returns_no_fills() {
         let mut queue = InputQueue::<TestConfig>::new();
+        queue.first_frame = false;
         queue.last_added_frame = Frame::MAX;
         queue.head = 1;
         queue.inputs[0] = PlayerInput::new(Frame::MAX, TestInput { inp: 7 });
-        assert!(queue.set_frame_delay(1).is_empty());
+        queue.set_frame_delay(1);
+        let (frame, fills) = queue.add_input_with_fills(PlayerInput::new(0, TestInput { inp: 8 }));
+        assert_eq!(frame, NULL_FRAME);
+        assert!(fills.is_empty());
     }
 
     #[test]
@@ -708,9 +717,11 @@ mod input_queue_tests {
             queue.add_input(PlayerInput::new(i, TestInput { inp: i as u8 }));
         }
 
-        // Increase delay from 0 to 2; the fills should be stamped with the last known input
-        let fills = queue.set_frame_delay(2);
+        // Increase delay from 0 to 2; the fills are committed with the next input
+        queue.set_frame_delay(2);
+        let (frame, fills) = queue.add_input_with_fills(PlayerInput::new(5, TestInput { inp: 5 }));
 
+        assert_eq!(frame, 7);
         assert_eq!(fills.len(), 2);
         // Both fill frames carry the last input value (inp=4)
         assert!(fills.iter().all(|f| f.input.inp == 4));

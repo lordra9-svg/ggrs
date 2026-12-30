@@ -53,6 +53,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: input-queue delay-gap fill and queue-head arithmetic guard against overflowing at the frame limit
 - fix: increasing input delay mid-session when existing queued inputs leave no room for the delay gap drops the input instead of overflowing the circular input queue
 - fix: set_input_delay now rejects a delay increase that does not fit alongside queued inputs, instead of sending fill inputs and leaving the player unable to submit further inputs
+- fix: changing the input delay more than once before the next input no longer sends gap-fill inputs to peers that the local queue never commits, which desynchronized the peers
 - fix: spectator input ingestion rejects negative frames
 - fix: rollback skips negative or too-old frames instead of hitting load_frame assertions
 - fix: sparse-saving rollback skips when the only saved state is newer than the first incorrect frame instead of panicking
