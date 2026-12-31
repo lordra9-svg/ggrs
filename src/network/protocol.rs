@@ -990,6 +990,17 @@ impl<T: Config> UdpProtocol<T> {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn queued_checksum_reports(&self) -> Vec<(Frame, u128)> {
+        self.send_queue
+            .iter()
+            .filter_map(|msg| match &msg.body {
+                MessageBody::ChecksumReport(body) => Some((body.frame, body.checksum)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Upon receiving a `QualityReport`, update network stats and reply with a `QualityReply`.
     fn on_quality_report(&mut self, body: &QualityReport) {
         self.remote_frame_advantage = i32::from(body.frame_advantage);
@@ -1054,6 +1065,19 @@ impl<T: Config> UdpProtocol<T> {
             checksum,
         };
         self.queue_message(MessageBody::ChecksumReport(body));
+    }
+
+    /// Drops reports for frames after `frame` from both the receive history and
+    /// the outgoing queue, because those states are about to be resimulated.
+    pub(crate) fn invalidate_checksum_reports_after(&mut self, frame: Frame) {
+        self.pending_checksums
+            .retain(|&report_frame, _| report_frame <= frame);
+        self.send_queue.retain(|msg| {
+            !matches!(
+                &msg.body,
+                MessageBody::ChecksumReport(body) if body.frame > frame
+            )
+        });
     }
 }
 
@@ -1181,6 +1205,25 @@ mod protocol_tests {
         protocol.desync_detection = DesyncDetection::On { interval: 1 };
         protocol.handle_message(&checksum_message(NULL_FRAME, 0));
         assert!(protocol.pending_checksums.is_empty());
+    }
+
+    #[test]
+    fn invalidating_checksums_after_rollback_drops_newer_reports() {
+        let mut protocol = running_protocol(vec![0], 1);
+        protocol.desync_detection = DesyncDetection::On { interval: 1 };
+        protocol.pending_checksums.insert(4, 44);
+        protocol.pending_checksums.insert(5, 55);
+        protocol.pending_checksums.insert(6, 66);
+        protocol.send_checksum_report(4, 444);
+        protocol.send_checksum_report(5, 555);
+        protocol.send_checksum_report(6, 666);
+
+        protocol.invalidate_checksum_reports_after(4);
+
+        assert_eq!(protocol.pending_checksums.get(&4), Some(&44));
+        assert!(!protocol.pending_checksums.contains_key(&5));
+        assert!(!protocol.pending_checksums.contains_key(&6));
+        assert_eq!(protocol.queued_checksum_reports(), vec![(4, 444)]);
     }
 
     #[test]
