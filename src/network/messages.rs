@@ -115,6 +115,11 @@ pub(crate) struct QualityReply {
 pub(crate) struct ChecksumReport {
     pub checksum: u128,
     pub frame: Frame,
+    /// Monotonic per-sender report sequence, used to reject delayed older reports.
+    pub sequence: u64,
+    /// Digest of the sender's disconnect status when the checksum was computed.
+    /// Reports with a different digest describe an incompatible simulation version.
+    pub status_digest: u64,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -71,7 +71,9 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: changing the input delay more than once before the next input no longer sends gap-fill inputs to peers that the local queue never commits, which desynchronized the peers
 - fix: startup blank delay-fill prefixes synthesized by remote input queues are not sent to peers, preserving fills that share a frame with another local player's real input, so high input delay does not exhaust the pending-output window
 - fix: disconnect-driven rollbacks that would change inputs already published to spectators or retained late-spectator history return `InvalidRequest` instead of leaving spectator playback stale, while rollbacks at the next unpublished frame still proceed
-- fix: rollbacks discard checksum history and pending checksum reports for states after the loaded frame, then send replacement checksums once corrected saves complete
+- fix: rollbacks discard local checksum history and queued outgoing checksum reports for states after the loaded frame, then send replacement checksums once corrected saves complete while retaining received reports for validation
+- fix: lockstep sessions reject a peer-reported historical disconnect that would require rollback with `InvalidRequest` instead of advancing with a divergent simulation
+- fix: checksum reports carry a sender sequence and disconnect-status digest so local-only rollbacks keep valid peer reports, delayed or pre-rollback reports are ignored, and reports from incompatible disconnect histories are not compared
 - fix: spectator input ingestion rejects negative frames
 - fix: rollback skips negative or too-old frames instead of hitting load_frame assertions
 - fix: sparse-saving rollback skips when the only saved state is newer than the first incorrect frame instead of panicking

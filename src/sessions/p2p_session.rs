@@ -299,8 +299,9 @@ impl<T: Config> P2PSession<T> {
     /// # Errors
     /// - Returns [`InvalidRequest`] if a local input is missing for any registered local player,
     ///   if the session has reached the maximum frame number, if a peer-reported disconnect
-    ///   cannot be reconciled because the required rollback state is no longer available, or if a
-    ///   rollback would change inputs already published to spectators.
+    ///   cannot be reconciled (because the required rollback state is no longer available or the
+    ///   session is in lockstep mode), or if a rollback would change inputs already published to
+    ///   spectators.
     /// - Returns [`NotSynchronized`] if the session is not yet synchronized with remote peers.
     /// - Returns [`PredictionThreshold`] (rollback mode only) if the remote peer is too far behind.
     ///
@@ -442,6 +443,18 @@ impl<T: Config> P2PSession<T> {
         self.update_player_disconnects();
 
         if lockstep {
+            if self.disconnect_frame != NULL_FRAME {
+                // Lockstep sessions never save game state, so a disconnect
+                // that changes already-simulated frames cannot be reconciled
+                // by resimulation. Reject it before registering inputs instead
+                // of silently continuing with a different simulation than peers.
+                return Err(GgrsError::InvalidRequest {
+                    info: format!(
+                        "Cannot reconcile peer-reported disconnect at frame {} in lockstep mode.",
+                        self.disconnect_frame
+                    ),
+                });
+            }
             self.advance_lockstep_frame(&mut requests);
         } else {
             self.advance_rollback_frame(&mut requests)?;
@@ -1578,10 +1591,12 @@ impl<T: Config> P2PSession<T> {
             as Frame
     }
 
-    /// Discards checksum history and pending reports for states that a
-    /// rollback is about to resimulate. The checksum of `frame_to_load` itself
-    /// stays valid because loading that state does not change it; corrected
-    /// states after it are reported again once their saves complete.
+    /// Discards local checksum history and queued outgoing reports for states
+    /// that a rollback is about to resimulate. The checksum of `frame_to_load`
+    /// itself stays valid because loading that state does not change it;
+    /// corrected states after it are reported again once their saves complete.
+    /// Received peer reports are kept because the reporting peer's history may
+    /// still be valid; comparisons validate their status digest and sequence.
     fn invalidate_checksums_after(&mut self, frame_to_load: Frame) {
         self.local_checksum_history
             .retain(|&frame, _| frame <= frame_to_load);
@@ -1594,8 +1609,33 @@ impl<T: Config> P2PSession<T> {
                 .unwrap_or(NULL_FRAME);
         }
         for remote in self.player_reg.remotes.values_mut() {
-            remote.invalidate_checksum_reports_after(frame_to_load);
+            remote.invalidate_queued_checksum_reports_after(frame_to_load);
         }
+    }
+
+    /// Deterministic digest of the simulation-relevant disconnect state for a
+    /// checksum at `frame`. A player disconnected after `last_frame` only
+    /// changes states after `last_frame + 1`, so earlier frames keep a digest
+    /// compatible with their pre-disconnect reports.
+    fn disconnect_status_digest_for(statuses: &[ConnectionStatus], frame: Frame) -> u64 {
+        let affected_cutoff = frame.saturating_sub(1);
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for status in statuses {
+            let changes_frame = status.disconnected && status.last_frame < affected_cutoff;
+            hash ^= u64::from(changes_frame);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            if changes_frame {
+                for byte in status.last_frame.to_le_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+        hash
+    }
+
+    fn disconnect_status_digest(&self, frame: Frame) -> u64 {
+        Self::disconnect_status_digest_for(&self.local_connect_status, frame)
     }
 
     fn compare_local_checksums_against_peers(&mut self) {
@@ -1604,19 +1644,30 @@ impl<T: Config> P2PSession<T> {
                 for remote in self.player_reg.remotes.values_mut() {
                     let mut checked_frames = Vec::new();
 
-                    for (&remote_frame, &remote_checksum) in &remote.pending_checksums {
+                    for (&remote_frame, report) in &remote.pending_checksums {
                         if remote_frame >= self.sync_layer.last_confirmed_frame() {
                             // we're still waiting for inputs for this frame
+                            continue;
+                        }
+                        let status_digest = Self::disconnect_status_digest_for(
+                            &self.local_connect_status,
+                            remote_frame,
+                        );
+                        if report.status_digest != status_digest {
+                            // The peer computed this checksum under a different
+                            // disconnect history version. Keep the report (it
+                            // may be replaced by a corrected report) but do not
+                            // compare incompatible versions.
                             continue;
                         }
                         if let Some(&local_checksum) =
                             self.local_checksum_history.get(&remote_frame)
                         {
-                            if local_checksum != remote_checksum {
+                            if local_checksum != report.checksum {
                                 self.event_queue.push_back(GgrsEvent::DesyncDetected {
                                     frame: remote_frame,
                                     local_checksum,
-                                    remote_checksum,
+                                    remote_checksum: report.checksum,
                                     addr: remote.peer_addr(),
                                 });
                             }
@@ -1656,8 +1707,9 @@ impl<T: Config> P2PSession<T> {
 
                     if let Some(checksum) = cell.checksum() {
                         let checksum_frame = cell.frame();
+                        let status_digest = self.disconnect_status_digest(checksum_frame);
                         for remote in self.player_reg.remotes.values_mut() {
-                            remote.send_checksum_report(checksum_frame, checksum);
+                            remote.send_checksum_report(checksum_frame, checksum, status_digest);
                         }
                         self.last_sent_checksum_frame = checksum_frame;
                         // collect locally for later comparison
@@ -1681,6 +1733,7 @@ impl<T: Config> P2PSession<T> {
 mod tests {
     use super::*;
     use crate::network::messages::{Message, MessageBody};
+    use crate::network::protocol::PendingChecksum;
     use crate::PredictRepeatLast;
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
@@ -2030,11 +2083,19 @@ mod tests {
         session.sync_layer.set_last_confirmed_frame(5, false);
         session.local_checksum_history.insert(4, 10);
 
+        let status_digest = session.disconnect_status_digest(4);
         {
             let remote = session.player_reg.remotes.get_mut(&addr).unwrap();
-            remote.pending_checksums.insert(4, 11); // mismatching, confirmed
-            remote.pending_checksums.insert(5, 12); // not yet confirmed
-            remote.pending_checksums.insert(i32::MAX, 13); // hostile future frame
+            for (frame, checksum) in [(4, 11), (5, 12), (i32::MAX, 13)] {
+                remote.pending_checksums.insert(
+                    frame,
+                    PendingChecksum {
+                        checksum,
+                        sequence: 1,
+                        status_digest,
+                    },
+                );
+            }
         }
 
         session.compare_local_checksums_against_peers();
@@ -2568,15 +2629,35 @@ mod tests {
         session.local_checksum_history.insert(9, 9);
         session.local_checksum_history.insert(10, 10);
         session.last_sent_checksum_frame = 10;
+        let old_digest_9 = session.disconnect_status_digest(9);
+        let old_digest_10 = session.disconnect_status_digest(10);
         {
             let remote = session.player_reg.remotes.get_mut(&addr).unwrap();
-            remote.pending_checksums.insert(9, 9);
-            remote.pending_checksums.insert(10, 999);
-            remote.send_checksum_report(10, 10);
-            remote.send_checksum_report(9, 9);
+            remote.pending_checksums.insert(
+                9,
+                PendingChecksum {
+                    checksum: 9,
+                    sequence: 1,
+                    status_digest: old_digest_9,
+                },
+            );
+            remote.pending_checksums.insert(
+                10,
+                PendingChecksum {
+                    checksum: 999,
+                    sequence: 1,
+                    status_digest: old_digest_10,
+                },
+            );
+            remote.send_checksum_report(10, 10, old_digest_10);
+            remote.send_checksum_report(9, 9, old_digest_9);
         }
 
         session.disconnect_player_at_frame(1, 8);
+        let new_digest_9 = session.disconnect_status_digest(9);
+        let new_digest_10 = session.disconnect_status_digest(10);
+        assert_eq!(old_digest_9, new_digest_9);
+        assert_ne!(old_digest_10, new_digest_10);
         let mut requests = Vec::new();
         session
             .handle_rollback_and_save(10, &mut requests)
@@ -2591,9 +2672,28 @@ mod tests {
             .any(|event| matches!(event, GgrsEvent::DesyncDetected { .. })));
         {
             let remote = session.player_reg.remotes.get_mut(&addr).unwrap();
+            // Received reports are retained; queued outgoing reports after the
+            // loaded frame are dropped because our own state will change.
             assert!(remote.pending_checksums.contains_key(&9));
-            assert!(!remote.pending_checksums.contains_key(&10));
+            assert!(remote.pending_checksums.contains_key(&10));
             assert_eq!(remote.queued_checksum_reports(), vec![(9, 9)]);
+        }
+
+        // Reports computed under the pre-disconnect version must not be
+        // compared against corrected local checksums even after confirmation.
+        session.sync_layer.set_last_confirmed_frame(11, false);
+        session.compare_local_checksums_against_peers();
+        assert!(!session
+            .event_queue
+            .iter()
+            .any(|event| matches!(event, GgrsEvent::DesyncDetected { .. })));
+        {
+            let remote = session.player_reg.remotes.get(&addr).unwrap();
+            assert!(
+                !remote.pending_checksums.contains_key(&9),
+                "frame 9 is unaffected by the disconnect cutoff and still compares"
+            );
+            assert!(remote.pending_checksums.contains_key(&10));
         }
 
         // Once the application saves the resimulated state, the corrected
@@ -2612,7 +2712,30 @@ mod tests {
         {
             let remote = session.player_reg.remotes.get_mut(&addr).unwrap();
             assert_eq!(remote.queued_checksum_reports(), vec![(9, 9), (10, 333)]);
-            remote.pending_checksums.insert(10, 333);
+            // Accept a corrected peer report with the new disconnect digest,
+            // then verify a delayed older report cannot overwrite it.
+            remote.handle_message(&Message {
+                header: crate::network::messages::MessageHeader { magic: 0 },
+                body: MessageBody::ChecksumReport(crate::network::messages::ChecksumReport {
+                    frame: 10,
+                    checksum: 333,
+                    sequence: 2,
+                    status_digest: new_digest_10,
+                }),
+            });
+            remote.handle_message(&Message {
+                header: crate::network::messages::MessageHeader { magic: 0 },
+                body: MessageBody::ChecksumReport(crate::network::messages::ChecksumReport {
+                    frame: 10,
+                    checksum: 999,
+                    sequence: 1,
+                    status_digest: old_digest_10,
+                }),
+            });
+            assert_eq!(
+                remote.pending_checksums.get(&10).map(|p| p.checksum),
+                Some(333)
+            );
         }
         session.sync_layer.set_last_confirmed_frame(11, false);
         session.compare_local_checksums_against_peers();
@@ -2620,6 +2743,114 @@ mod tests {
             .event_queue
             .iter()
             .any(|event| matches!(event, GgrsEvent::DesyncDetected { .. })));
+        let remote = session.player_reg.remotes.get(&addr).unwrap();
+        assert!(!remote.pending_checksums.contains_key(&10));
+    }
+
+    #[test]
+    fn local_rollback_preserves_valid_remote_checksum_report() {
+        let (mut session, addr) = populated_session(false, DesyncDetection::On { interval: 1 });
+        let status_digest = session.disconnect_status_digest(6);
+        {
+            let remote = session.player_reg.remotes.get_mut(&addr).unwrap();
+            remote.pending_checksums.insert(
+                6,
+                PendingChecksum {
+                    checksum: 66,
+                    sequence: 1,
+                    status_digest,
+                },
+            );
+        }
+        session.sync_layer.set_last_confirmed_frame(4, false);
+
+        let mut requests = Vec::new();
+        session.adjust_gamestate(5, 4, &mut requests);
+        assert_eq!(session.sync_layer.current_frame(), 11);
+        {
+            let remote = session.player_reg.remotes.get(&addr).unwrap();
+            assert_eq!(
+                remote.pending_checksums.get(&6).map(|p| p.checksum),
+                Some(66),
+                "a local-only rollback must keep the peer's valid report"
+            );
+        }
+
+        // After resimulation, the corrected local checksum matches the
+        // preserved peer report and clears it without a false desync.
+        session.local_checksum_history.insert(6, 66);
+        session.sync_layer.set_last_confirmed_frame(7, false);
+        session.compare_local_checksums_against_peers();
+        assert!(!session
+            .event_queue
+            .iter()
+            .any(|event| matches!(event, GgrsEvent::DesyncDetected { .. })));
+        let remote = session.player_reg.remotes.get(&addr).unwrap();
+        assert!(!remote.pending_checksums.contains_key(&6));
+    }
+
+    #[test]
+    fn lockstep_rejects_historical_disconnect_that_requires_rollback() {
+        let addr: SocketAddr = "127.0.0.1:12350".parse().unwrap();
+        let mut players = PlayerRegistry::new();
+        players.handles.insert(0, PlayerType::Local);
+        players.handles.insert(1, PlayerType::Remote(addr));
+        let endpoint = crate::network::protocol::UdpProtocol::new(
+            vec![1],
+            addr,
+            2,
+            1,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+            60,
+            DesyncDetection::Off,
+        );
+        players.remotes.insert(addr, endpoint);
+        let mut session = P2PSession::<TestConfig>::new(
+            2,
+            0,
+            Box::new(NoopSocket),
+            players,
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        session.state = SessionState::Running;
+        for frame in 0..=10 {
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_local_input(0, PlayerInput::new(frame, frame as u8)),
+                frame
+            );
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_remote_input(1, PlayerInput::new(frame, frame as u8)),
+                frame
+            );
+            session.sync_layer.advance_frame();
+        }
+        assert_eq!(session.sync_layer.current_frame(), 11);
+        session.local_connect_status[0].last_frame = 10;
+        session.local_connect_status[1].last_frame = 10;
+        session.add_local_input(0, 0).unwrap();
+
+        session.disconnect_player_at_frame(1, 9);
+        assert_eq!(session.disconnect_frame, 10);
+        let result = session.advance_frame_after_poll();
+        assert!(
+            matches!(result, Err(GgrsError::InvalidRequest { .. })),
+            "lockstep mode cannot replay a historical disconnect"
+        );
+        assert_eq!(session.sync_layer.current_frame(), 11);
+        assert_eq!(session.sync_layer.last_added_frame(0), 10);
+        assert_eq!(session.disconnect_frame, 10);
+        assert!(session.pending_local_inputs.contains_key(&0));
     }
 
     struct RecordingSocket {

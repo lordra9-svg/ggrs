@@ -172,6 +172,13 @@ enum ProtocolState {
     Shutdown,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingChecksum {
+    pub(crate) checksum: u128,
+    pub(crate) sequence: u64,
+    pub(crate) status_digest: u64,
+}
+
 pub(crate) struct UdpProtocol<T>
 where
     T: Config,
@@ -222,8 +229,9 @@ where
     last_recv_time: Instant,
 
     // debug desync
-    pub(crate) pending_checksums: HashMap<Frame, u128>,
+    pub(crate) pending_checksums: HashMap<Frame, PendingChecksum>,
     desync_detection: DesyncDetection,
+    checksum_sequence: u64,
 }
 
 impl<T: Config> PartialEq for UdpProtocol<T> {
@@ -310,6 +318,7 @@ impl<T: Config> UdpProtocol<T> {
             // debug desync
             pending_checksums: HashMap::new(),
             desync_detection,
+            checksum_sequence: 0,
         }
     }
 
@@ -1033,6 +1042,16 @@ impl<T: Config> UdpProtocol<T> {
             return;
         }
 
+        // UDP packets can be delayed or reordered. Once a newer report for a
+        // frame has been accepted, ignore older reports from pre-rollback
+        // history instead of overwriting the corrected checksum with a stale
+        // one.
+        if let Some(existing) = self.pending_checksums.get(&body.frame) {
+            if body.sequence < existing.sequence {
+                return;
+            }
+        }
+
         if self.pending_checksums.len() >= MAX_CHECKSUM_HISTORY_SIZE {
             // Use i64 and saturating arithmetic: `body.frame` is peer-controlled
             // and may be near i32::MIN, and `interval` may be large.
@@ -1045,7 +1064,14 @@ impl<T: Config> UdpProtocol<T> {
             self.pending_checksums
                 .retain(|&frame, _| frame >= oldest_frame_to_keep);
         }
-        self.pending_checksums.insert(body.frame, body.checksum);
+        self.pending_checksums.insert(
+            body.frame,
+            PendingChecksum {
+                checksum: body.checksum,
+                sequence: body.sequence,
+                status_digest: body.status_digest,
+            },
+        );
 
         // A hostile peer can send reports for distinct frames in a wide
         // interval window and grow this map without bound. Keep only the most
@@ -1059,19 +1085,28 @@ impl<T: Config> UdpProtocol<T> {
         }
     }
 
-    pub(crate) fn send_checksum_report(&mut self, frame_to_send: Frame, checksum: u128) {
+    pub(crate) fn send_checksum_report(
+        &mut self,
+        frame_to_send: Frame,
+        checksum: u128,
+        status_digest: u64,
+    ) {
+        let sequence = self.checksum_sequence.saturating_add(1);
+        self.checksum_sequence = sequence;
         let body = ChecksumReport {
             frame: frame_to_send,
             checksum,
+            sequence,
+            status_digest,
         };
         self.queue_message(MessageBody::ChecksumReport(body));
     }
 
-    /// Drops reports for frames after `frame` from both the receive history and
-    /// the outgoing queue, because those states are about to be resimulated.
-    pub(crate) fn invalidate_checksum_reports_after(&mut self, frame: Frame) {
-        self.pending_checksums
-            .retain(|&report_frame, _| report_frame <= frame);
+    /// Drops queued outgoing reports for frames after `frame`, because those
+    /// states are about to be resimulated. Received reports are kept: the
+    /// reporting peer's history may still be valid, and report version checks
+    /// prevent stale reports from being compared against corrected state.
+    pub(crate) fn invalidate_queued_checksum_reports_after(&mut self, frame: Frame) {
         self.send_queue.retain(|msg| {
             !matches!(
                 &msg.body,
@@ -1163,9 +1198,31 @@ mod protocol_tests {
     }
 
     fn checksum_message(frame: Frame, checksum: u128) -> Message {
+        checksum_message_with_version(frame, checksum, 1, 0)
+    }
+
+    fn checksum_message_with_version(
+        frame: Frame,
+        checksum: u128,
+        sequence: u64,
+        status_digest: u64,
+    ) -> Message {
         Message {
             header: MessageHeader { magic: 0 },
-            body: MessageBody::ChecksumReport(ChecksumReport { frame, checksum }),
+            body: MessageBody::ChecksumReport(ChecksumReport {
+                frame,
+                checksum,
+                sequence,
+                status_digest,
+            }),
+        }
+    }
+
+    fn pending_checksum(checksum: u128, sequence: u64, status_digest: u64) -> PendingChecksum {
+        PendingChecksum {
+            checksum,
+            sequence,
+            status_digest,
         }
     }
 
@@ -1181,7 +1238,9 @@ mod protocol_tests {
         let mut protocol = running_protocol(vec![0], 1);
         protocol.desync_detection = DesyncDetection::On { interval: u32::MAX };
         for frame in 0..MAX_CHECKSUM_HISTORY_SIZE as Frame {
-            protocol.pending_checksums.insert(frame, 0);
+            protocol
+                .pending_checksums
+                .insert(frame, pending_checksum(0, 0, 0));
         }
         protocol.handle_message(&checksum_message(0, 0));
         assert!(protocol.pending_checksums.contains_key(&0));
@@ -1208,22 +1267,54 @@ mod protocol_tests {
     }
 
     #[test]
-    fn invalidating_checksums_after_rollback_drops_newer_reports() {
+    fn invalidating_queued_checksum_reports_after_rollback_keeps_received_reports() {
         let mut protocol = running_protocol(vec![0], 1);
         protocol.desync_detection = DesyncDetection::On { interval: 1 };
-        protocol.pending_checksums.insert(4, 44);
-        protocol.pending_checksums.insert(5, 55);
-        protocol.pending_checksums.insert(6, 66);
-        protocol.send_checksum_report(4, 444);
-        protocol.send_checksum_report(5, 555);
-        protocol.send_checksum_report(6, 666);
+        protocol
+            .pending_checksums
+            .insert(4, pending_checksum(44, 1, 0));
+        protocol
+            .pending_checksums
+            .insert(5, pending_checksum(55, 1, 0));
+        protocol
+            .pending_checksums
+            .insert(6, pending_checksum(66, 1, 0));
+        protocol.send_checksum_report(4, 444, 0);
+        protocol.send_checksum_report(5, 555, 0);
+        protocol.send_checksum_report(6, 666, 0);
 
-        protocol.invalidate_checksum_reports_after(4);
+        protocol.invalidate_queued_checksum_reports_after(4);
 
-        assert_eq!(protocol.pending_checksums.get(&4), Some(&44));
-        assert!(!protocol.pending_checksums.contains_key(&5));
-        assert!(!protocol.pending_checksums.contains_key(&6));
+        assert_eq!(
+            protocol.pending_checksums.get(&4).map(|p| p.checksum),
+            Some(44)
+        );
+        assert_eq!(
+            protocol.pending_checksums.get(&5).map(|p| p.checksum),
+            Some(55)
+        );
+        assert_eq!(
+            protocol.pending_checksums.get(&6).map(|p| p.checksum),
+            Some(66)
+        );
         assert_eq!(protocol.queued_checksum_reports(), vec![(4, 444)]);
+    }
+
+    #[test]
+    fn delayed_older_checksum_report_is_ignored() {
+        let mut protocol = running_protocol(vec![0], 1);
+        protocol.desync_detection = DesyncDetection::On { interval: 1 };
+        protocol.handle_message(&checksum_message_with_version(6, 222, 2, 7));
+        protocol.handle_message(&checksum_message_with_version(6, 111, 1, 7));
+
+        assert_eq!(
+            protocol.pending_checksums.get(&6).map(|p| p.checksum),
+            Some(222)
+        );
+        assert_eq!(
+            protocol.pending_checksums.get(&6).map(|p| p.sequence),
+            Some(2)
+        );
     }
 
     #[test]
@@ -1417,6 +1508,8 @@ mod protocol_tests {
                 4 => MessageBody::ChecksumReport(ChecksumReport {
                     frame: next() as i32,
                     checksum: next() as u128,
+                    sequence: next(),
+                    status_digest: next(),
                 }),
                 5 => MessageBody::SyncRequest(SyncRequest {
                     random_request: next() as u32,
