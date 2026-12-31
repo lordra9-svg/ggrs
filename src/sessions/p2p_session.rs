@@ -1152,23 +1152,10 @@ impl<T: Config> P2PSession<T> {
                     ),
                 });
             }
-            if rollback_target.is_some() && first_incorrect < self.next_spectator_frame {
-                // Spectators consume confirmed inputs frame by frame and do
-                // not support rollback. Lowering the disconnect cutoff can
-                // change inputs for frames already sent to live spectators or
-                // stored in the late-spectator history, so report that the
-                // rollback cannot be reconciled instead of silently leaving
-                // spectator playback inconsistent with peers. Frames at or
-                // after next_spectator_frame have not been published yet and
-                // remain safe to correct.
-                return Err(GgrsError::InvalidRequest {
-                    info: format!(
-                        "Cannot reconcile rollback at frame {first_incorrect}: inputs for frames before {} were already published to spectators.",
-                        self.next_spectator_frame
-                    ),
-                });
+            let rolled_back = self.adjust_gamestate(first_incorrect, confirmed_frame, requests);
+            if rolled_back {
+                self.reconcile_spectators_after_rollback(first_incorrect);
             }
-            self.adjust_gamestate(first_incorrect, confirmed_frame, requests);
             self.disconnect_frame = NULL_FRAME;
         }
 
@@ -1287,6 +1274,60 @@ impl<T: Config> P2PSession<T> {
         // after all this, we should have arrived at the same frame where we started
         assert_eq!(self.sync_layer.current_frame(), current_frame);
         true
+    }
+
+    /// Keeps spectators and retained late-spectator history consistent after a
+    /// rollback changed inputs for frames at or after `first_incorrect`.
+    fn reconcile_spectators_after_rollback(&mut self, first_incorrect: Frame) {
+        if first_incorrect >= self.next_spectator_frame {
+            return;
+        }
+
+        if self.late_spectators {
+            // Rewrite retained history for every published frame whose inputs
+            // may have changed, so future spectators and spectators that have
+            // not reached those frames replay the corrected inputs.
+            for frame in first_incorrect..self.next_spectator_frame {
+                let inputs = self
+                    .sync_layer
+                    .confirmed_inputs(frame, &self.local_connect_status);
+                assert_eq!(inputs.len(), self.num_players);
+                let mut input_map = HashMap::new();
+                for (handle, input) in inputs.iter().enumerate() {
+                    assert!(input.frame == NULL_FRAME || input.frame == frame);
+                    input_map.insert(handle, *input);
+                }
+                debug_assert_eq!(self.input_history.len(), self.next_spectator_frame as usize);
+                self.input_history[frame as usize] =
+                    InputBytes::from_inputs::<T>(self.num_players, &input_map);
+            }
+
+            // A spectator that already received a changed frame cannot roll
+            // back, so disconnect it. Spectators whose cursor has not passed
+            // `first_incorrect` will stream the repaired history instead.
+            let stale_spectators: Vec<T::Address> = self
+                .player_reg
+                .spectators
+                .iter()
+                .filter_map(|(addr, endpoint)| {
+                    let cursor = self.spectator_cursors.get(addr).copied().unwrap_or(0);
+                    (endpoint.is_running() && cursor > first_incorrect).then(|| addr.clone())
+                })
+                .collect();
+            for addr in stale_spectators {
+                if let Some(endpoint) = self.player_reg.spectators.get_mut(&addr) {
+                    endpoint.disconnect();
+                }
+            }
+        } else {
+            // Without retained history every running spectator has consumed
+            // the changed frames and cannot be resynchronized in place.
+            for endpoint in self.player_reg.spectators.values_mut() {
+                if endpoint.is_running() {
+                    endpoint.disconnect();
+                }
+            }
+        }
     }
 
     /// For each spectator, send all confirmed input up until the minimum confirmed frame.
@@ -2622,27 +2663,111 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_rollback_rejects_frames_already_published_to_spectators() {
+    fn disconnect_rollback_repairs_published_late_spectator_history() {
         let (mut session, _addr) = populated_session(true, DesyncDetection::Off);
         session.send_confirmed_inputs_to_spectators(10);
         assert_eq!(session.next_spectator_frame, 11);
         assert_eq!(session.input_history.len(), 11);
+        let published_frame_8 = session.input_history[8].clone();
         let published_frame_9 = session.input_history[9].clone();
+        let published_frame_10 = session.input_history[10].clone();
         session.sync_layer.set_last_confirmed_frame(10, false);
 
         session.disconnect_player_at_frame(1, 8);
         assert_eq!(session.disconnect_frame, 9);
         let mut requests = Vec::new();
-        let result = session.handle_rollback_and_save(10, &mut requests);
-        assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
-        assert!(requests.is_empty());
+        session
+            .handle_rollback_and_save(10, &mut requests)
+            .expect("no connected spectator should block the rollback");
+        assert_eq!(session.disconnect_frame, NULL_FRAME);
         assert_eq!(session.sync_layer.current_frame(), 11);
-        assert_eq!(session.disconnect_frame, 9);
         assert_eq!(session.next_spectator_frame, 11);
         assert_eq!(
-            session.input_history[9].bytes, published_frame_9.bytes,
-            "already-published history must not be silently left stale"
+            session.input_history[8].bytes, published_frame_8.bytes,
+            "frames before the disconnect cutoff stay unchanged"
         );
+        assert_ne!(
+            session.input_history[9].bytes, published_frame_9.bytes,
+            "published history after the cutoff must be repaired"
+        );
+        assert_ne!(
+            session.input_history[10].bytes, published_frame_10.bytes,
+            "all affected published frames must be repaired"
+        );
+        let loaded = requests.iter().find_map(|request| match request {
+            GgrsRequest::LoadGameState { frame, .. } => Some(*frame),
+            _ => None,
+        });
+        assert_eq!(loaded, Some(9));
+    }
+
+    #[test]
+    fn disconnect_rollback_disconnects_stale_late_spectators_and_keeps_lagging() {
+        let (mut session, _addr) = populated_session(true, DesyncDetection::Off);
+        session.send_confirmed_inputs_to_spectators(10);
+        let stale_addr: SocketAddr = "127.0.0.1:12351".parse().unwrap();
+        let fresh_addr: SocketAddr = "127.0.0.1:12352".parse().unwrap();
+        session.add_spectator(stale_addr).unwrap();
+        session.add_spectator(fresh_addr).unwrap();
+        session
+            .player_reg
+            .spectators
+            .get_mut(&stale_addr)
+            .unwrap()
+            .mark_running_for_test();
+        session
+            .player_reg
+            .spectators
+            .get_mut(&fresh_addr)
+            .unwrap()
+            .mark_running_for_test();
+        // The stale spectator already received frame 9; the lagging one is
+        // still waiting to receive frame 9 and will stream repaired history.
+        session.spectator_cursors.insert(stale_addr, 10);
+        session.spectator_cursors.insert(fresh_addr, 9);
+        session.sync_layer.set_last_confirmed_frame(10, false);
+
+        session.disconnect_player_at_frame(1, 8);
+        let mut requests = Vec::new();
+        session
+            .handle_rollback_and_save(10, &mut requests)
+            .expect("rollback should repair history and disconnect only stale spectators");
+        assert_eq!(session.disconnect_frame, NULL_FRAME);
+        assert!(!session.player_reg.spectators[&stale_addr].is_running());
+        assert!(session.player_reg.spectators[&fresh_addr].is_running());
+    }
+
+    #[test]
+    fn disconnect_rollback_disconnects_running_spectators_without_late_history() {
+        let (mut session, _addr) = populated_session(false, DesyncDetection::Off);
+        let spec_addr: SocketAddr = "127.0.0.1:12353".parse().unwrap();
+        let mut endpoint = crate::network::protocol::UdpProtocol::new(
+            vec![2],
+            spec_addr,
+            2,
+            2,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+            60,
+            DesyncDetection::Off,
+        );
+        endpoint.mark_running_for_test();
+        session
+            .player_reg
+            .handles
+            .insert(2, PlayerType::Spectator(spec_addr));
+        session.player_reg.spectators.insert(spec_addr, endpoint);
+        session.send_confirmed_inputs_to_spectators(10);
+        assert_eq!(session.next_spectator_frame, 11);
+        session.sync_layer.set_last_confirmed_frame(10, false);
+
+        session.disconnect_player_at_frame(1, 8);
+        let mut requests = Vec::new();
+        session
+            .handle_rollback_and_save(10, &mut requests)
+            .expect("rollback should proceed after disconnecting live spectators");
+        assert_eq!(session.disconnect_frame, NULL_FRAME);
+        assert!(!session.player_reg.spectators[&spec_addr].is_running());
     }
 
     #[test]
