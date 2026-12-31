@@ -16,9 +16,11 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: rewinding a rejected remote input also lowers acknowledgements carried by queued retry packets, so a retry cannot make the sender drop the rejected frame
 - fix: a peer-reported disconnect lowers the local last-received input frame to the agreed disconnect frame, so resimulation treats that player as disconnected from the same frame as peers
 - fix: a peer-reported disconnect that cannot be reconciled because the required rollback state is gone now returns an explicit `InvalidRequest` error instead of being silently dropped and letting peers diverge
+- fix: rollback eligibility accounts for the retained `last_confirmed_frame - 1` input boundary, so a peer-reported disconnect at that boundary replays from the retained state instead of failing
 - fix: local input queues are preflighted before committing or advancing, and input delay plus prediction/check window combinations that do not fit the queue are rejected at build time and in `set_input_delay`
 - fix: lockstep sessions reserve the extra queue slot used by their delayed confirmation bookkeeping, rejecting input delay 126 while allowing 125
 - fix: sync-test and P2P sessions no longer advance while clearing a local input that the queue rejected
+- fix: sync-test sessions at the frame limit return `InvalidRequest` before input preflight or checksum processing
 - fix: rollback on caught-up player disconnect when the spectator has caught up (fixes issue with desync detection)
 - fix: malformed input packets are now discarded with warnings instead of panicking when connection status lengths, start frames, compressed payloads, or decoded player input shapes are invalid
 - fix: malformed input packets with an invalid trailing input are discarded as a whole instead of applying their valid prefix and leaving received inputs unretained
@@ -67,6 +69,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: increasing input delay mid-session when existing queued inputs leave no room for the delay gap drops the input instead of overflowing the circular input queue
 - fix: set_input_delay now rejects a delay increase that does not fit alongside queued inputs, instead of sending fill inputs and leaving the player unable to submit further inputs
 - fix: changing the input delay more than once before the next input no longer sends gap-fill inputs to peers that the local queue never commits, which desynchronized the peers
+- fix: startup blank delay-fill prefixes synthesized by remote input queues are not sent to peers, preserving fills that share a frame with another local player's real input, so high input delay does not exhaust the pending-output window
 - fix: spectator input ingestion rejects negative frames
 - fix: rollback skips negative or too-old frames instead of hitting load_frame assertions
 - fix: sparse-saving rollback skips when the only saved state is newer than the first incorrect frame instead of panicking

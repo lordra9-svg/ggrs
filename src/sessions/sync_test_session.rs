@@ -109,11 +109,19 @@ impl<T: Config> SyncTestSession<T> {
     /// You should fulfill all requests in the exact order they are provided. Failure to do so will cause panics later.
     ///
     /// # Errors
+    /// - Returns [`InvalidRequest`] if local input is missing, does not fit in the input queue,
+    ///   or the session has reached the maximum frame number.
     /// - Returns [`MismatchedChecksum`] if checksums don't match after resimulation.
     ///
     /// [`Vec<GgrsRequest>`]: GgrsRequest
+    /// [`InvalidRequest`]: GgrsError::InvalidRequest
     /// [`MismatchedChecksum`]: GgrsError::MismatchedChecksum
     pub fn advance_frame(&mut self) -> Result<Vec<GgrsRequest<T>>, GgrsError> {
+        if self.sync_layer.current_frame() == Frame::MAX {
+            return Err(GgrsError::InvalidRequest {
+                info: "Session reached the maximum frame number.".to_owned(),
+            });
+        }
         // We require inputs for all players before changing any session state:
         // comparing checksums prunes history and simulates rollbacks, so a
         // missing-input error must not be returned after that work ran.
@@ -320,6 +328,41 @@ mod tests {
                 "frame {frame} must be stored, not dropped"
             );
         }
+    }
+
+    #[test]
+    fn advance_at_frame_limit_errors_before_preflight() {
+        let mut session = SyncTestSession::<TestConfig>::new(1, 8, 0, 0);
+        session
+            .sync_layer
+            .set_current_frame_for_test(Frame::MAX - 1);
+        session.add_local_input(0, 1).unwrap();
+        let error = match session.advance_frame() {
+            Ok(_) => panic!("no input was stored for the resumed frame"),
+            Err(error) => error,
+        };
+        match error {
+            GgrsError::InvalidRequest { info } => {
+                // The terminal-frame guard must not reject Frame::MAX - 1.
+                assert!(info.contains("queue"), "unexpected error: {info}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        session.sync_layer.set_current_frame_for_test(Frame::MAX);
+        session.add_local_input(0, 2).unwrap();
+        let error = match session.advance_frame() {
+            Ok(_) => panic!("advancing past the frame limit must fail"),
+            Err(error) => error,
+        };
+        match error {
+            GgrsError::InvalidRequest { info } => {
+                assert!(info.contains("maximum frame"), "unexpected error: {info}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(session.current_frame(), Frame::MAX);
+        assert_eq!(session.local_inputs.len(), 1);
     }
 
     #[test]

@@ -356,6 +356,11 @@ impl<T: Config> UdpProtocol<T> {
         self.pending_output.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_running_for_test(&mut self) {
+        self.state = ProtocolState::Running;
+    }
+
     pub(crate) fn is_synchronized(&self) -> bool {
         self.state == ProtocolState::Running
             || self.state == ProtocolState::Disconnected

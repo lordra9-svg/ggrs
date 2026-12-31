@@ -16,7 +16,7 @@ use tracing::{debug, trace, warn};
 use instant::{Duration, Instant};
 use std::collections::vec_deque::Drain;
 use std::collections::VecDeque;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::TryInto;
 
 const RECOMMENDATION_INTERVAL: Frame = 60;
@@ -780,24 +780,72 @@ impl<T: Config> P2PSession<T> {
     }
 
     fn register_local_inputs(&mut self) {
+        struct RegisteredInput<T: Config> {
+            handle: PlayerHandle,
+            actual_frame: Frame,
+            input: T::Input,
+            fills: Vec<PlayerInput<T::Input>>,
+            startup_fill_frames: BTreeSet<Frame>,
+        }
+
+        let mut registered: Vec<RegisteredInput<T>> = Vec::new();
         for handle in self.player_reg.local_player_handles() {
             let player_input = *self
                 .pending_local_inputs
                 .get(&handle)
                 .expect("Missing local input while calling advance_frame().");
+            let startup = self.sync_layer.last_added_frame(handle) == NULL_FRAME;
             let (actual_frame, fills) = self
                 .sync_layer
                 .add_local_input_with_fills(handle, player_input);
-            for fill_input in fills {
+            let startup_fill_frames = if startup {
+                fills
+                    .iter()
+                    .filter(|fill| fill.frame != NULL_FRAME)
+                    .map(|fill| fill.frame)
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            registered.push(RegisteredInput {
+                handle,
+                actual_frame,
+                input: player_input.input,
+                fills,
+                startup_fill_frames,
+            });
+        }
+
+        // A remote input queue with no received inputs yet synthesizes the same
+        // blank prefix when its first input arrives at the delayed frame. Omit
+        // frames that are startup blank fills for every local player so a large
+        // input delay does not fill the endpoint's pending-output window; keep
+        // any frame that also carries another local player's real input.
+        let mut common_startup_fills: Option<BTreeSet<Frame>> = None;
+        for entry in &registered {
+            common_startup_fills = Some(match common_startup_fills {
+                None => entry.startup_fill_frames.clone(),
+                Some(common) => common
+                    .intersection(&entry.startup_fill_frames)
+                    .copied()
+                    .collect(),
+            });
+        }
+        let common_startup_fills = common_startup_fills.unwrap_or_default();
+
+        for entry in registered {
+            for fill_input in entry.fills {
                 if fill_input.frame != NULL_FRAME {
-                    self.local_connect_status[handle].last_frame = fill_input.frame;
-                    self.queue_outgoing_local_input(handle, fill_input);
+                    self.local_connect_status[entry.handle].last_frame = fill_input.frame;
+                    if !common_startup_fills.contains(&fill_input.frame) {
+                        self.queue_outgoing_local_input(entry.handle, fill_input);
+                    }
                 }
             }
-            if actual_frame != NULL_FRAME {
-                let queued_input = PlayerInput::new(actual_frame, player_input.input);
-                self.local_connect_status[handle].last_frame = queued_input.frame;
-                self.queue_outgoing_local_input(handle, queued_input);
+            if entry.actual_frame != NULL_FRAME {
+                let queued_input = PlayerInput::new(entry.actual_frame, entry.input);
+                self.local_connect_status[entry.handle].last_frame = queued_input.frame;
+                self.queue_outgoing_local_input(entry.handle, queued_input);
             }
         }
         self.send_ready_outgoing_inputs_to_remotes();
@@ -1127,10 +1175,10 @@ impl<T: Config> P2PSession<T> {
         // With sparse saving the loadable frame is the last saved frame, which
         // can be newer than a first-incorrect frame reported for an earlier
         // disconnect. There is no saved state we could correct from, so skip
-        // instead of tripping the assertion below. Likewise, inputs up to the
-        // last confirmed frame are discarded, so a peer-claimed disconnect
-        // older than that cannot be re-simulated from the input queues.
-        let oldest_with_inputs = self.sync_layer.last_confirmed_frame();
+        // instead of tripping the assertion below. Likewise, confirming frame
+        // C discards inputs through C - 1 but retains C - 1 itself, so a
+        // rollback target at that retained boundary is still replayable.
+        let oldest_with_inputs = self.sync_layer.last_confirmed_frame().saturating_sub(1);
         if frame_to_load <= NULL_FRAME
             || frame_to_load >= current_frame
             || frame_to_load < oldest_loadable
@@ -1595,9 +1643,10 @@ impl<T: Config> P2PSession<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::messages::Message;
+    use crate::network::messages::{Message, MessageBody};
     use crate::PredictRepeatLast;
     use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
 
     struct NoopSocket;
 
@@ -2288,6 +2337,198 @@ mod tests {
                 NULL_FRAME
             );
         }
+    }
+
+    #[test]
+    fn disconnect_claim_at_retained_confirmed_boundary_is_reconciled() {
+        let addr: SocketAddr = "127.0.0.1:12347".parse().unwrap();
+        let mut players = PlayerRegistry::new();
+        players.handles.insert(0, PlayerType::Local);
+        players.handles.insert(1, PlayerType::Remote(addr));
+        let endpoint = crate::network::protocol::UdpProtocol::new(
+            vec![1],
+            addr,
+            2,
+            1,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+            60,
+            DesyncDetection::Off,
+        );
+        players.remotes.insert(addr, endpoint);
+        let mut session = P2PSession::<TestConfig>::new(
+            2,
+            8,
+            Box::new(NoopSocket),
+            players,
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        for frame in 0..=10 {
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_remote_input(0, PlayerInput::new(frame, frame as u8)),
+                frame
+            );
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_remote_input(1, PlayerInput::new(frame, frame as u8)),
+                frame
+            );
+            session.local_connect_status[0].last_frame = frame;
+            session.local_connect_status[1].last_frame = frame;
+            let req = session.sync_layer.save_current_state();
+            if let GgrsRequest::SaveGameState { cell, frame } = req {
+                cell.save(frame, Some(()), None);
+            }
+            session.sync_layer.advance_frame();
+        }
+        // Confirming frame 10 discards inputs through frame 9, but frame 9
+        // itself remains retained and loadable.
+        session.sync_layer.set_last_confirmed_frame(10, false);
+
+        session.disconnect_player_at_frame(1, 8);
+        assert_eq!(session.disconnect_frame, 9);
+        let mut requests = Vec::new();
+        session
+            .handle_rollback_and_save(10, &mut requests)
+            .expect("retained confirmed-boundary rollback should replay");
+        assert_eq!(session.disconnect_frame, NULL_FRAME);
+        assert_eq!(session.sync_layer.current_frame(), 11);
+        let loaded = requests.iter().find_map(|request| match request {
+            GgrsRequest::LoadGameState { frame, .. } => Some(*frame),
+            _ => None,
+        });
+        assert_eq!(loaded, Some(9));
+        let replayed: Vec<_> = requests
+            .iter()
+            .filter_map(|request| match request {
+                GgrsRequest::AdvanceFrame { inputs } => Some(inputs.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replayed.len(), 2);
+        for inputs in replayed {
+            assert_eq!(inputs[0].1, InputStatus::Confirmed);
+            assert_eq!(inputs[1].1, InputStatus::Disconnected);
+        }
+    }
+
+    struct RecordingSocket {
+        sent: Arc<Mutex<Vec<Message>>>,
+    }
+
+    impl NonBlockingSocket<SocketAddr> for RecordingSocket {
+        fn send_to(&mut self, msg: &Message, _addr: &SocketAddr) {
+            self.sent.lock().unwrap().push(msg.clone());
+        }
+
+        fn receive_all_messages(&mut self) -> Vec<(SocketAddr, Message)> {
+            Vec::new()
+        }
+    }
+
+    fn recording_session(
+        num_players: usize,
+        input_delay: usize,
+        local_handles: &[PlayerHandle],
+    ) -> (P2PSession<TestConfig>, Arc<Mutex<Vec<Message>>>, SocketAddr) {
+        let addr: SocketAddr = "127.0.0.1:12348".parse().unwrap();
+        let mut players = PlayerRegistry::new();
+        for &handle in local_handles {
+            players.handles.insert(handle, PlayerType::Local);
+        }
+        players
+            .handles
+            .insert(num_players - 1, PlayerType::Remote(addr));
+        let mut endpoint = crate::network::protocol::UdpProtocol::new(
+            vec![num_players - 1],
+            addr,
+            num_players,
+            local_handles.len(),
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+            60,
+            DesyncDetection::Off,
+        );
+        endpoint.mark_running_for_test();
+        players.remotes.insert(addr, endpoint);
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut session = P2PSession::<TestConfig>::new(
+            num_players,
+            8,
+            Box::new(RecordingSocket { sent: sent.clone() }),
+            players,
+            false,
+            DesyncDetection::Off,
+            input_delay,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        session.state = SessionState::Running;
+        (session, sent, addr)
+    }
+
+    #[test]
+    fn startup_delay_blank_prefix_is_synthesized_by_peer() {
+        let (mut session, sent, addr) = recording_session(2, 118, &[0]);
+        session
+            .pending_local_inputs
+            .insert(0, PlayerInput::new(0, 7u8));
+        session
+            .advance_frame_after_poll()
+            .expect("first frame should advance");
+
+        let endpoint = session.player_reg.remotes.get(&addr).unwrap();
+        assert_eq!(endpoint.pending_output_len(), 1);
+        let sent = sent.lock().unwrap();
+        let input = sent
+            .iter()
+            .find_map(|msg| match &msg.body {
+                MessageBody::Input(body) => Some(body),
+                _ => None,
+            })
+            .expect("an input message should be sent");
+        assert_eq!(input.start_frame, 118);
+    }
+
+    #[test]
+    fn startup_delay_fills_shared_with_real_input_are_preserved() {
+        let (mut session, sent, addr) = recording_session(3, 0, &[0, 1]);
+        session.set_input_delay(0, 3).unwrap();
+        session
+            .pending_local_inputs
+            .insert(0, PlayerInput::new(0, 1u8));
+        session
+            .pending_local_inputs
+            .insert(1, PlayerInput::new(0, 9u8));
+        session
+            .advance_frame_after_poll()
+            .expect("first frame should advance");
+
+        let endpoint = session.player_reg.remotes.get(&addr).unwrap();
+        assert_eq!(endpoint.pending_output_len(), 1);
+        let sent = sent.lock().unwrap();
+        let input = sent
+            .iter()
+            .find_map(|msg| match &msg.body {
+                MessageBody::Input(body) => Some(body),
+                _ => None,
+            })
+            .expect("an input message should be sent");
+        assert_eq!(input.start_frame, 0);
+        let decoded =
+            crate::network::compression::decode(&[0u8], &input.bytes).expect("input decodes");
+        assert_eq!(decoded, vec![vec![0u8, 9u8]]);
     }
 
     #[test]

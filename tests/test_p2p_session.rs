@@ -504,6 +504,53 @@ fn test_confirmed_frame_after_all_remotes_disconnect() {
 
 #[test]
 #[serial]
+fn test_high_startup_input_delay_syncs_without_pending_exhaustion() -> Result<(), GgrsError> {
+    let addr1 = stubs::localhost(7795);
+    let addr2 = stubs::localhost(7796);
+
+    let mut sess1 = SessionBuilder::<StubConfig>::new()
+        .with_input_delay(118)
+        .add_player(PlayerType::Local, 0)?
+        .add_player(PlayerType::Remote(addr2), 1)?
+        .start_p2p_session(UdpNonBlockingSocket::bind_to_port(7795).unwrap())?;
+    let mut sess2 = SessionBuilder::<StubConfig>::new()
+        .with_input_delay(118)
+        .add_player(PlayerType::Remote(addr1), 0)?
+        .add_player(PlayerType::Local, 1)?
+        .start_p2p_session(UdpNonBlockingSocket::bind_to_port(7796).unwrap())?;
+    stubs::sync_p2p_sessions(&mut sess1, &mut sess2);
+
+    let mut stub1 = stubs::GameStub::new();
+    let mut stub2 = stubs::GameStub::new();
+    for i in 0..30 {
+        sess1.add_local_input(0, StubInput { inp: i })?;
+        sess2.add_local_input(1, StubInput { inp: i })?;
+        let requests1 = sess1.advance_frame()?;
+        let requests2 = sess2.advance_frame()?;
+        assert!(
+            !sess1
+                .events()
+                .any(|event| matches!(event, GgrsEvent::Disconnected { .. })),
+            "session 1 disconnected a peer while draining startup inputs"
+        );
+        assert!(
+            !sess2
+                .events()
+                .any(|event| matches!(event, GgrsEvent::Disconnected { .. })),
+            "session 2 disconnected a peer while draining startup inputs"
+        );
+        stub1.handle_requests(requests1);
+        stub2.handle_requests(requests2);
+    }
+
+    assert_eq!(stub1.gs.frame, 30);
+    assert_eq!(stub2.gs.frame, 30);
+    assert_eq!(stub1.gs.state, stub2.gs.state);
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn test_set_input_delay_mid_session() -> Result<(), GgrsError> {
     let (mut sess1, mut sess2) = stubs::make_p2p_sessions(7779, 8889);
     stubs::sync_p2p_sessions(&mut sess1, &mut sess2);
