@@ -1567,6 +1567,28 @@ mod protocol_tests {
         let status = protocol.peer_connect_status(0);
         assert!(!status.disconnected);
         assert_eq!(status.last_frame, NULL_FRAME);
+
+        // A packet with a valid base frame that reaches decoding but contains
+        // an empty encoded player input must also leave the protocol unchanged.
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus {
+                disconnected: true,
+                last_frame: 99,
+            }],
+            disconnect_requested: false,
+            start_frame: 0,
+            ack_frame: 0,
+            base_frame: NULL_FRAME,
+            bytes: encode(&blank, [Vec::new()].iter()),
+        });
+
+        protocol.handle_message(&msg);
+
+        assert_eq!(protocol.pending_output_len(), 1);
+        assert_eq!(protocol.last_acked_input.frame, NULL_FRAME);
+        let status = protocol.peer_connect_status(0);
+        assert!(!status.disconnected);
+        assert_eq!(status.last_frame, NULL_FRAME);
     }
 
     #[test]

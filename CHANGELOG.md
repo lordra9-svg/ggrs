@@ -14,8 +14,8 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: input batches are encoded as the largest leading prefix that fits the receiver's decoded-size limit, and a single oversized input reports one disconnect instead of queueing an undecodable packet
 - fix: a remote input rejected by the session queue rewinds the protocol acknowledgement so the sender keeps it pending and retransmits it, instead of losing the acknowledged frame and stalling the player
 - fix: rewinding a rejected remote input also lowers acknowledgements carried by queued retry packets, so a retry cannot make the sender drop the rejected frame
-- fix: stale disconnect frames no longer mask a real misprediction from a connected peer, so rollback still loads and resimulates the correct frame
-- fix: skipping an unloadable stale disconnect no longer clears live prediction state, so a later misprediction from a connected peer is still detected and rolled back
+- fix: a peer-reported disconnect lowers the local last-received input frame to the agreed disconnect frame, so resimulation treats that player as disconnected from the same frame as peers
+- fix: a peer-reported disconnect that cannot be reconciled because the required rollback state is gone now returns an explicit `InvalidRequest` error instead of being silently dropped and letting peers diverge
 - fix: local input queues are preflighted before committing or advancing, and input delay plus prediction/check window combinations that do not fit the queue are rejected at build time and in `set_input_delay`
 - fix: lockstep sessions reserve the extra queue slot used by their delayed confirmation bookkeeping, rejecting input delay 126 while allowing 125
 - fix: sync-test and P2P sessions no longer advance while clearing a local input that the queue rejected
@@ -50,6 +50,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: desync-detection interval and checksum-history arithmetic saturate instead of overflowing on extreme intervals or frame counters
 - fix: `confirmed_frame()` only confirms input frames that are actually stored in each player queue, so peer-claimed status cannot trigger missing-input panics
 - fix: spectator frame advancement checks for the frame limit instead of overflowing at `i32::MAX`
+- fix: P2P frame advancement returns `InvalidRequest` at the frame limit before registering inputs instead of repeatedly reporting an unchanged frame
 - fix: sparse-saving frame-gap calculation saturates when the last saved frame is `NULL_FRAME`, avoiding an overflow at the frame limit
 - fix: rollback skips loading a `NULL_FRAME` or a not-yet-simulated future frame instead of underflowing or tripping `load_frame` bounds assertions
 - fix: discarding confirmed frames on an empty input queue no longer marks a phantom input as present
@@ -69,7 +70,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: spectator input ingestion rejects negative frames
 - fix: rollback skips negative or too-old frames instead of hitting load_frame assertions
 - fix: sparse-saving rollback skips when the only saved state is newer than the first incorrect frame instead of panicking
-- fix: disconnect rollbacks older than already-confirmed frames are skipped instead of indexing discarded inputs
+- fix: disconnect rollbacks older than already-confirmed frames report `InvalidRequest` instead of indexing discarded inputs or silently diverging
 - fix: input decoding checks the 4-byte length prefix against the remaining buffer without usize overflow on 32-bit targets
 - fix: spectator input ingestion rejects invalid player indices and stale frames before creating an input row
 - fix: checksum reports for negative frames are ignored, keeping peer-provided checksum state free of invalid frames

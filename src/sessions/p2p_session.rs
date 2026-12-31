@@ -297,7 +297,9 @@ impl<T: Config> P2PSession<T> {
     /// rollback mode this is not an error; it is the normal wait behaviour.
     ///
     /// # Errors
-    /// - Returns [`InvalidRequest`] if a local input is missing for any registered local player.
+    /// - Returns [`InvalidRequest`] if a local input is missing for any registered local player,
+    ///   if the session has reached the maximum frame number, or if a peer-reported disconnect
+    ///   cannot be reconciled because the required rollback state is no longer available.
     /// - Returns [`NotSynchronized`] if the session is not yet synchronized with remote peers.
     /// - Returns [`PredictionThreshold`] (rollback mode only) if the remote peer is too far behind.
     ///
@@ -370,6 +372,12 @@ impl<T: Config> P2PSession<T> {
             return Err(GgrsError::NotSynchronized);
         }
 
+        if self.sync_layer.current_frame() == Frame::MAX {
+            return Err(GgrsError::InvalidRequest {
+                info: "Session reached the maximum frame number.".to_owned(),
+            });
+        }
+
         // check if input for all local players is queued
         for handle in self.player_reg.local_player_handles() {
             if !self.pending_local_inputs.contains_key(&handle) {
@@ -435,7 +443,7 @@ impl<T: Config> P2PSession<T> {
         if lockstep {
             self.advance_lockstep_frame(&mut requests);
         } else {
-            self.advance_rollback_frame(&mut requests);
+            self.advance_rollback_frame(&mut requests)?;
         }
 
         /*
@@ -909,9 +917,16 @@ impl<T: Config> P2PSession<T> {
                     .get_mut(addr)
                     .expect("There should be no address without registered endpoint");
 
-                // mark the affected players as disconnected
+                // mark the affected players as disconnected at the agreed
+                // frame. A peer reporting an earlier disconnect may have
+                // received fewer inputs from this player than we did, so lower
+                // our last received frame too; otherwise resimulation would
+                // keep using the extra queued inputs while peers simulate the
+                // player as disconnected.
                 for &handle in endpoint.handles() {
                     self.local_connect_status[handle].disconnected = true;
+                    self.local_connect_status[handle].last_frame =
+                        std::cmp::min(self.local_connect_status[handle].last_frame, last_frame);
                 }
                 endpoint.disconnect();
 
@@ -1009,12 +1024,15 @@ impl<T: Config> P2PSession<T> {
     /// up to `max_prediction` frames ahead of the last confirmed frame.
     /// NULL_FRAME for `last_confirmed_frame` is treated as 0 frames ahead so prediction can
     /// start immediately from frame 0 without any prior confirmation.
-    fn advance_rollback_frame(&mut self, requests: &mut Vec<GgrsRequest<T>>) {
+    fn advance_rollback_frame(
+        &mut self,
+        requests: &mut Vec<GgrsRequest<T>>,
+    ) -> Result<(), GgrsError> {
         // find the confirmed frame for which we received all inputs
         let confirmed_frame = self.confirmed_frame();
 
         // check game consistency and roll back, if necessary
-        self.handle_rollback_and_save(confirmed_frame, requests);
+        self.handle_rollback_and_save(confirmed_frame, requests)?;
 
         // send confirmed inputs to spectators before throwing them away
         self.send_confirmed_inputs_to_spectators(confirmed_frame);
@@ -1043,6 +1061,7 @@ impl<T: Config> P2PSession<T> {
                 self.sync_layer.current_frame()
             );
         }
+        Ok(())
     }
 
     /// Roll back to `min_confirmed` frame and resimulate the game with most up-to-date input data.
@@ -1050,26 +1069,29 @@ impl<T: Config> P2PSession<T> {
         &mut self,
         confirmed_frame: Frame,
         requests: &mut Vec<GgrsRequest<T>>,
-    ) {
+    ) -> Result<(), GgrsError> {
         let real_incorrect = self.sync_layer.check_simulation_consistency(NULL_FRAME);
-        let mut first_incorrect = match (self.disconnect_frame, real_incorrect) {
+        let first_incorrect = match (self.disconnect_frame, real_incorrect) {
             (NULL_FRAME, other) | (other, NULL_FRAME) => other,
             (disconnect, real) => std::cmp::min(disconnect, real),
         };
         if first_incorrect != NULL_FRAME {
             if self.disconnect_frame != NULL_FRAME
-                && self.rollback_target(self.disconnect_frame).is_none()
+                && self.rollback_target(first_incorrect).is_none()
             {
-                // A stale disconnect frame (for example one older than the last
-                // confirmed frame) cannot be rolled back to. Ignore it entirely:
-                // it must not mask a real misprediction from a connected peer,
-                // and when there is no real mismatch it must not clear live
-                // predictions that are needed to detect one arriving later.
-                first_incorrect = real_incorrect;
+                // A peer-reported disconnect cannot be reconciled when the
+                // inputs or saved state needed to roll back to it are gone
+                // (for example when the reported disconnect frame is older
+                // than the last confirmed frame). Continuing would silently
+                // simulate the disconnected player differently from peers.
+                return Err(GgrsError::InvalidRequest {
+                    info: format!(
+                        "Cannot reconcile peer-reported disconnect at frame {}: required rollback state is no longer available.",
+                        self.disconnect_frame
+                    ),
+                });
             }
-            if first_incorrect != NULL_FRAME {
-                self.adjust_gamestate(first_incorrect, confirmed_frame, requests);
-            }
+            self.adjust_gamestate(first_incorrect, confirmed_frame, requests);
             self.disconnect_frame = NULL_FRAME;
         }
 
@@ -1079,6 +1101,7 @@ impl<T: Config> P2PSession<T> {
         } else {
             requests.push(self.sync_layer.save_current_state());
         }
+        Ok(())
     }
 
     /// Returns the frame a rollback for `first_incorrect` would load, or `None` when no
@@ -1629,7 +1652,7 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_claim_older_than_confirmed_frames_is_skipped() {
+    fn disconnect_claim_older_than_confirmed_frames_reports_error() {
         let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
         let mut players = PlayerRegistry::new();
         players.handles.insert(0, PlayerType::Local);
@@ -1684,12 +1707,15 @@ mod tests {
         // A peer-claimed disconnect at frame 2 asks for a rollback to frame 3,
         // whose inputs were already discarded when frame 10 was confirmed.
         session.disconnect_player_at_frame(1, 2);
+        assert_eq!(session.local_connect_status[1].last_frame, 2);
+        assert_eq!(session.disconnect_frame, 3);
         let mut requests = Vec::new();
-        session.handle_rollback_and_save(10, &mut requests);
-        assert!(!requests
-            .iter()
-            .any(|request| matches!(request, GgrsRequest::LoadGameState { .. })));
+        let result = session.handle_rollback_and_save(10, &mut requests);
+        assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+        assert!(requests.is_empty());
         assert_eq!(session.sync_layer.current_frame(), 10);
+        // The error stays pending instead of being dropped silently.
+        assert_eq!(session.disconnect_frame, 3);
     }
 
     #[test]
@@ -2146,22 +2172,17 @@ mod tests {
                 NULL_FRAME
             );
 
-            // A stale disconnect at frame 2 would roll back before the
-            // confirmed inputs, but must not hide the real mismatch at 10.
+            // A stale disconnect at frame 2 cannot be rolled back to. The
+            // session must report an explicit error instead of silently
+            // discarding it, even when a real mismatch is also pending.
             session.disconnect_frame = 3;
             let mut requests = Vec::new();
-            session.handle_rollback_and_save(8, &mut requests);
-            let loaded = requests.iter().find_map(|request| match request {
-                GgrsRequest::LoadGameState { frame, .. } => Some(*frame),
-                _ => None,
-            });
-            assert_eq!(
-                loaded,
-                Some(if sparse_saving { 9 } else { 10 }),
-                "sparse_saving={sparse_saving}"
-            );
-            assert_eq!(session.disconnect_frame, NULL_FRAME);
-            assert_eq!(
+            let result = session.handle_rollback_and_save(8, &mut requests);
+            assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+            assert!(requests.is_empty());
+            assert_eq!(session.disconnect_frame, 3);
+            assert_eq!(session.sync_layer.current_frame(), 12);
+            assert_ne!(
                 session.sync_layer.check_simulation_consistency(NULL_FRAME),
                 NULL_FRAME
             );
@@ -2221,14 +2242,24 @@ mod tests {
             );
 
             // A stalled tick sees only a stale, unloadable disconnect frame. It
-            // must not clear the live prediction waiting on frame 11.
+            // reports an error without touching the live prediction waiting on
+            // frame 11.
             session.disconnect_frame = 3;
             let mut requests = Vec::new();
-            session.handle_rollback_and_save(10, &mut requests);
-            assert_eq!(session.disconnect_frame, NULL_FRAME);
+            let result = session.handle_rollback_and_save(10, &mut requests);
+            assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+            assert!(requests.is_empty());
+            assert_eq!(session.disconnect_frame, 3);
+            assert_eq!(session.sync_layer.current_frame(), 18);
+            assert_eq!(
+                session.sync_layer.check_simulation_consistency(NULL_FRAME),
+                NULL_FRAME
+            );
 
             // A differing input for predicted frame 11 arrives afterwards and
-            // must still be detected and rolled back to the corrected state.
+            // is still detected and rolled back once the stale disconnect has
+            // been cleared by the application handling the error.
+            session.disconnect_frame = NULL_FRAME;
             assert_eq!(
                 session
                     .sync_layer
@@ -2240,7 +2271,9 @@ mod tests {
                 NULL_FRAME
             );
             let mut requests = Vec::new();
-            session.handle_rollback_and_save(10, &mut requests);
+            session
+                .handle_rollback_and_save(10, &mut requests)
+                .expect("real mismatch should still roll back");
             let loaded = requests.iter().find_map(|request| match request {
                 GgrsRequest::LoadGameState { frame, .. } => Some(*frame),
                 _ => None,
@@ -2255,6 +2288,35 @@ mod tests {
                 NULL_FRAME
             );
         }
+    }
+
+    #[test]
+    fn advance_at_frame_limit_errors_before_registering_input() {
+        let mut players = PlayerRegistry::new();
+        players.handles.insert(0, PlayerType::Local);
+        let mut session = P2PSession::<TestConfig>::new(
+            1,
+            8,
+            Box::new(NoopSocket),
+            players,
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        session.state = SessionState::Running;
+        session.sync_layer.set_current_frame_for_test(Frame::MAX);
+        session.add_local_input(0, 0).unwrap();
+        assert!(matches!(
+            session.advance_frame(),
+            Err(GgrsError::InvalidRequest { .. })
+        ));
+        assert_eq!(session.current_frame(), Frame::MAX);
+        assert_eq!(session.sync_layer.last_added_frame(0), NULL_FRAME);
+        assert_eq!(session.pending_local_inputs.len(), 1);
     }
 
     #[test]

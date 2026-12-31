@@ -197,6 +197,11 @@ impl<T: Config> SyncLayer<T> {
         self.current_frame
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_current_frame_for_test(&mut self, frame: Frame) {
+        self.current_frame = frame;
+    }
+
     pub(crate) fn advance_frame(&mut self) {
         // Saturating here keeps a very long-running session from wrapping the
         // frame counter into negative values; callers should end the match
