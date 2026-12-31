@@ -1219,12 +1219,15 @@ impl<T: Config> P2PSession<T> {
         Some(frame_to_load)
     }
 
+    /// Loads the saved state before `first_incorrect`, replays to `min_confirmed`,
+    /// and requests the corrected save. Returns `false` when no loadable rollback
+    /// state exists and the rollback was skipped.
     fn adjust_gamestate(
         &mut self,
         first_incorrect: Frame,
         min_confirmed: Frame,
         requests: &mut Vec<GgrsRequest<T>>,
-    ) {
+    ) -> bool {
         let current_frame = self.sync_layer.current_frame();
         let Some(frame_to_load) = self.rollback_target(first_incorrect) else {
             let attempted = if self.sparse_saving {
@@ -1239,7 +1242,7 @@ impl<T: Config> P2PSession<T> {
             // stale prediction state so later input() and confirmed-frame
             // bookkeeping do not panic on a frame outside the rollback window.
             self.sync_layer.reset_prediction();
-            return;
+            return false;
         };
 
         // we should always load a frame that is before or exactly the first incorrect frame
@@ -1283,6 +1286,7 @@ impl<T: Config> P2PSession<T> {
         }
         // after all this, we should have arrived at the same frame where we started
         assert_eq!(self.sync_layer.current_frame(), current_frame);
+        true
     }
 
     /// For each spectator, send all confirmed input up until the minimum confirmed frame.
@@ -1449,20 +1453,30 @@ impl<T: Config> P2PSession<T> {
             >= self.max_prediction as i32
         {
             // check if the current frame is confirmed, otherwise we need to roll back
-            if confirmed_frame >= self.sync_layer.current_frame() {
+            let rolled_back = if confirmed_frame >= self.sync_layer.current_frame() {
                 // the current frame is confirmed, save it
                 requests.push(self.sync_layer.save_current_state());
+                true
             } else {
                 // roll back to the last saved state, resimulate and save on the way
-                self.adjust_gamestate(last_saved, confirmed_frame, requests);
-            }
+                self.adjust_gamestate(last_saved, confirmed_frame, requests)
+            };
 
-            // after all this, we should have saved the confirmed state
-            assert!(
-                confirmed_frame == NULL_FRAME
-                    || self.sync_layer.last_saved_frame()
-                        == std::cmp::min(confirmed_frame, self.sync_layer.current_frame())
-            );
+            // after all this, we should have saved the confirmed state. If the
+            // rollback target was unavailable, the rollback was skipped and no
+            // save can be asserted; report the condition instead of panicking.
+            if rolled_back {
+                assert!(
+                    confirmed_frame == NULL_FRAME
+                        || self.sync_layer.last_saved_frame()
+                            == std::cmp::min(confirmed_frame, self.sync_layer.current_frame())
+                );
+            } else {
+                warn!(
+                    "Skipping sparse save at confirmed frame {} because rollback from saved frame {} was unavailable",
+                    confirmed_frame, last_saved
+                );
+            }
         }
     }
 
@@ -2435,6 +2449,38 @@ mod tests {
                 NULL_FRAME
             );
         }
+    }
+
+    #[test]
+    fn sparse_save_skips_assertion_when_rollback_target_unavailable() {
+        let mut session = P2PSession::<TestConfig>::new(
+            1,
+            8,
+            Box::new(NoopSocket),
+            PlayerRegistry::new(),
+            true,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        session.sync_layer.set_current_frame_for_test(4);
+        let save = session.sync_layer.save_current_state();
+        if let GgrsRequest::SaveGameState { cell, frame } = save {
+            cell.save(frame, Some(()), None);
+        }
+        session.sync_layer.set_current_frame_for_test(12);
+        // Sparse mode normally caps last_confirmed at the last saved frame, so
+        // this combination only occurs if that invariant is broken.
+        session.sync_layer.set_last_confirmed_frame(7, false);
+        assert_eq!(session.sync_layer.last_saved_frame(), 4);
+
+        let mut requests = Vec::new();
+        session.check_last_saved_state(4, 8, &mut requests);
+        assert!(requests.is_empty());
+        assert_eq!(session.sync_layer.current_frame(), 12);
     }
 
     #[test]
