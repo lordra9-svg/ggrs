@@ -801,6 +801,20 @@ impl<T: Config> UdpProtocol<T> {
             return;
         }
 
+        if !body.disconnect_requested {
+            if let Some(status) = body
+                .peer_connect_status
+                .iter()
+                .find(|status| status.last_frame < NULL_FRAME)
+            {
+                warn!(
+                    "Discarding input packet with connection status last frame {} below NULL_FRAME",
+                    status.last_frame
+                );
+                return;
+            }
+        }
+
         if body.start_frame < 0 {
             warn!(
                 "Discarding input packet with invalid start frame {}",
@@ -2033,6 +2047,65 @@ mod protocol_tests {
         });
         protocol.handle_message(&resend);
         assert_eq!(protocol.last_recv_frame, 129);
+    }
+
+    #[test]
+    fn connection_status_frame_below_null_frame_is_rejected_before_side_effects() {
+        let mut protocol = running_protocol(vec![0], 1);
+        let blank = blank_input(&protocol);
+        protocol.peer_connect_status[0] = ConnectionStatus {
+            disconnected: false,
+            last_frame: 5,
+        };
+        protocol.send_input_bytes(
+            InputBytes {
+                frame: 0,
+                bytes: test_input(0),
+            },
+            &[ConnectionStatus::default()],
+        );
+        assert_eq!(protocol.pending_output_len(), 1);
+
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus {
+                disconnected: true,
+                last_frame: NULL_FRAME - 1,
+            }],
+            disconnect_requested: false,
+            start_frame: 0,
+            ack_frame: 0,
+            base_frame: NULL_FRAME,
+            bytes: encode(&blank, [test_input(1)].iter()),
+        });
+        protocol.handle_message(&msg);
+
+        // The invalid cutoff discards the whole packet before any ack, status
+        // or input update.
+        assert_eq!(protocol.pending_output_len(), 1);
+        assert_eq!(protocol.last_acked_input.frame, NULL_FRAME);
+        assert_eq!(protocol.last_recv_frame, NULL_FRAME);
+        let status = protocol.peer_connect_status(0);
+        assert!(!status.disconnected);
+        assert_eq!(status.last_frame, 5);
+
+        // The NULL_FRAME sentinel itself and valid lower cutoffs are accepted.
+        let msg = input_message(Input {
+            peer_connect_status: vec![ConnectionStatus {
+                disconnected: true,
+                last_frame: NULL_FRAME,
+            }],
+            disconnect_requested: false,
+            start_frame: 0,
+            ack_frame: 0,
+            base_frame: NULL_FRAME,
+            bytes: encode(&blank, [test_input(1)].iter()),
+        });
+        protocol.handle_message(&msg);
+        let status = protocol.peer_connect_status(0);
+        assert!(status.disconnected);
+        assert_eq!(status.last_frame, NULL_FRAME);
+        assert_eq!(protocol.last_recv_frame, 0);
+        assert_eq!(protocol.pending_output_len(), 0);
     }
 
     #[test]

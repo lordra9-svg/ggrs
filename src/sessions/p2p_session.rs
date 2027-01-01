@@ -1728,12 +1728,20 @@ impl<T: Config> P2PSession<T> {
     fn compare_local_checksums_against_peers(&mut self) {
         match self.desync_detection {
             DesyncDetection::On { .. } => {
+                let checksum_cap = self.checksum_send_cap();
+                let pending_disconnect = self.disconnect_frame != NULL_FRAME;
                 for remote in self.player_reg.remotes.values_mut() {
                     let mut checked_frames = Vec::new();
 
                     for (&remote_frame, report) in &remote.pending_checksums {
                         if remote_frame >= self.sync_layer.last_confirmed_frame() {
                             // we're still waiting for inputs for this frame
+                            continue;
+                        }
+                        if pending_disconnect && remote_frame > checksum_cap {
+                            // A pending disconnect will resimulate states after
+                            // the rollback frame; do not compare their stale
+                            // checksums under the new disconnect history.
                             continue;
                         }
                         let status_digest = Self::disconnect_status_digest_for(
@@ -1771,22 +1779,39 @@ impl<T: Config> P2PSession<T> {
         }
     }
 
+    /// Highest frame whose checksum may be sent or compared right now. While a
+    /// disconnect rollback is pending, states after the rollback frame will
+    /// change, so their checksums are suppressed until the rollback
+    /// invalidates and re-saves them.
+    fn checksum_send_cap(&self) -> Frame {
+        if self.disconnect_frame == NULL_FRAME {
+            Frame::MAX
+        } else {
+            let last_confirmed = self.sync_layer.last_confirmed_frame();
+            last_confirmed
+                .min(self.disconnect_frame.saturating_sub(1))
+                .max(NULL_FRAME)
+        }
+    }
+
     fn check_checksum_send_interval(&mut self) {
         match self.desync_detection {
             DesyncDetection::On { interval } => {
                 let interval = Self::checksum_interval(interval);
                 let frame_to_send =
                     Self::next_checksum_frame(self.last_sent_checksum_frame, interval);
+                let send_limit = self
+                    .sync_layer
+                    .last_confirmed_frame()
+                    .min(self.checksum_send_cap());
 
-                if frame_to_send <= self.sync_layer.last_confirmed_frame() {
+                if frame_to_send <= send_limit {
                     let Some(cell) =
                         self.sync_layer
                             .saved_state_by_frame(frame_to_send)
                             .or_else(|| {
-                                self.sync_layer.latest_saved_state_in_range(
-                                    frame_to_send,
-                                    self.sync_layer.last_confirmed_frame(),
-                                )
+                                self.sync_layer
+                                    .latest_saved_state_in_range(frame_to_send, send_limit)
                             })
                     else {
                         return;
@@ -3188,6 +3213,74 @@ mod tests {
             .any(|event| matches!(event, GgrsEvent::DesyncDetected { .. })));
         let remote = session.player_reg.remotes.get(&addr).unwrap();
         assert!(!remote.pending_checksums.contains_key(&10));
+    }
+
+    #[test]
+    fn failed_disconnect_reconciliation_suppresses_stale_checksum_reports() {
+        let (mut session, addr) = populated_session(false, DesyncDetection::On { interval: 1 });
+        let old_digest_9 = session.disconnect_status_digest(9);
+        let old_digest_10 = session.disconnect_status_digest(10);
+        session.local_checksum_history.insert(9, 9);
+        session.local_checksum_history.insert(10, 10);
+        session.last_sent_checksum_frame = 8;
+        {
+            let remote = session.player_reg.remotes.get_mut(&addr).unwrap();
+            remote.pending_checksums.insert(
+                9,
+                PendingChecksum {
+                    checksum: 9,
+                    sequence: 1,
+                    status_digest: old_digest_9,
+                },
+            );
+            remote.pending_checksums.insert(
+                10,
+                PendingChecksum {
+                    checksum: 999,
+                    sequence: 1,
+                    status_digest: old_digest_10,
+                },
+            );
+        }
+        // Discard inputs through frame 9, retaining only frame 9, so a
+        // disconnect at frame 7 cannot roll back to frame 8.
+        session.sync_layer.set_last_confirmed_frame(10, false);
+        session.last_sent_checksum_frame = 8;
+
+        session.disconnect_player_at_frame(1, 7);
+        assert_eq!(session.disconnect_frame, 8);
+        session.state = SessionState::Running;
+        session
+            .pending_local_inputs
+            .insert(0, PlayerInput::new(11, 11u8));
+        let mut requests = Vec::new();
+        let result = session.handle_rollback_and_save(10, &mut requests);
+        assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+        assert_eq!(session.disconnect_frame, 8);
+
+        // A failed reconciliation keeps the disconnect pending. The saved
+        // checksum for the affected frame 9 must not be queued with the new
+        // disconnect digest, and the send cursor must not advance past the cap.
+        assert_eq!(session.checksum_send_cap(), 7);
+        session.check_checksum_send_interval();
+        assert_eq!(session.last_sent_checksum_frame, 8);
+        {
+            let remote = session.player_reg.remotes.get(&addr).unwrap();
+            assert!(
+                remote.queued_checksum_reports().is_empty(),
+                "suppressed reports must not be sent"
+            );
+        }
+        session.compare_local_checksums_against_peers();
+        {
+            let remote = session.player_reg.remotes.get(&addr).unwrap();
+            assert!(remote.pending_checksums.contains_key(&9));
+            assert!(remote.pending_checksums.contains_key(&10));
+        }
+        assert!(!session
+            .event_queue
+            .iter()
+            .any(|event| matches!(event, GgrsEvent::DesyncDetected { .. })));
     }
 
     #[test]
