@@ -522,9 +522,13 @@ fn test_high_startup_input_delay_syncs_without_pending_exhaustion() -> Result<()
 
     let mut stub1 = stubs::GameStub::new();
     let mut stub2 = stubs::GameStub::new();
-    for i in 0..30 {
-        sess1.add_local_input(0, StubInput { inp: i })?;
-        sess2.add_local_input(1, StubInput { inp: i })?;
+    let delay: i32 = 118;
+    let total_frames = 140;
+    for i in 0..total_frames {
+        let input0 = (i as u32) * 2 + 1;
+        let input1 = (i as u32) * 2 + 2;
+        sess1.add_local_input(0, StubInput { inp: input0 })?;
+        sess2.add_local_input(1, StubInput { inp: input1 })?;
         let requests1 = sess1.advance_frame()?;
         let requests2 = sess2.advance_frame()?;
         assert!(
@@ -539,13 +543,31 @@ fn test_high_startup_input_delay_syncs_without_pending_exhaustion() -> Result<()
                 .any(|event| matches!(event, GgrsEvent::Disconnected { .. })),
             "session 2 disconnected a peer while draining startup inputs"
         );
+        let frame = stub1.gs.frame;
+        if frame >= delay {
+            let submitted_index = (frame - delay) as usize;
+            let expected0 = (submitted_index as u32) * 2 + 1;
+            let expected1 = (submitted_index as u32) * 2 + 2;
+            for (label, requests) in [("session 1", &requests1), ("session 2", &requests2)] {
+                let Some(GgrsRequest::AdvanceFrame { inputs }) = requests
+                    .iter()
+                    .find(|request| matches!(request, GgrsRequest::AdvanceFrame { .. }))
+                else {
+                    panic!("{label} did not advance frame {frame}");
+                };
+                assert_eq!(inputs[0].0.inp, expected0, "{label} frame {frame} p0");
+                assert_eq!(inputs[1].0.inp, expected1, "{label} frame {frame} p1");
+            }
+        }
         stub1.handle_requests(requests1);
         stub2.handle_requests(requests2);
     }
 
-    assert_eq!(stub1.gs.frame, 30);
-    assert_eq!(stub2.gs.frame, 30);
+    assert_eq!(stub1.gs.frame, total_frames);
+    assert_eq!(stub2.gs.frame, total_frames);
     assert_eq!(stub1.gs.state, stub2.gs.state);
+    let expected_state = delay * 2 - (total_frames - delay);
+    assert_eq!(stub1.gs.state, expected_state);
     Ok(())
 }
 
