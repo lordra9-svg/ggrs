@@ -74,6 +74,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: connection-status merges adopt a lower disconnect cutoff for disconnected players and ignore stale connected statuses, so spectators report blank inputs after the cutoff as Disconnected
 - fix: `set_input_delay` rejects a delay increase whose next real input frame would overflow the frame limit, not only when the last fill frame fits
 - fix: repaired late-spectator history entries keep their frame number, so all-blank frames stream with continuous frame numbering instead of panicking
+- fix: multiple player disconnects before one advance now roll back to the earliest disconnect frame, so all affected frames are resimulated with the corrected disconnect statuses
 - fix: rollbacks discard local checksum history and queued outgoing checksum reports for states after the loaded frame, then send replacement checksums once corrected saves complete while retaining received reports for validation
 - fix: lockstep sessions reject a peer-reported historical disconnect that would require rollback with `InvalidRequest` instead of advancing with a divergent simulation
 - fix: checksum reports carry a sender sequence and disconnect-status digest so local-only rollbacks keep valid peer reports, delayed or pre-rollback reports are ignored, and reports from incompatible disconnect histories are not compared

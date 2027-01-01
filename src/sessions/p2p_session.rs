@@ -992,10 +992,18 @@ impl<T: Config> P2PSession<T> {
                 }
                 endpoint.disconnect();
 
-                if self.sync_layer.current_frame() > last_frame.saturating_add(1) {
+                let candidate = last_frame.saturating_add(1);
+                if self.sync_layer.current_frame() > candidate {
                     // remember to adjust simulation to account for the fact that the player disconnected a few frames ago,
                     // resimulating with correct disconnect flags (to account for user having some AI kick in).
-                    self.disconnect_frame = last_frame.saturating_add(1);
+                    // If another player already disconnected earlier in this tick, keep the
+                    // earliest frame so all affected frames are resimulated with the
+                    // corrected disconnect statuses instead of silently diverging from peers.
+                    self.disconnect_frame = if self.disconnect_frame == NULL_FRAME {
+                        candidate
+                    } else {
+                        std::cmp::min(self.disconnect_frame, candidate)
+                    };
                 }
             }
             PlayerType::Spectator(addr) => {
@@ -2804,6 +2812,104 @@ mod tests {
             .event_queue
             .iter()
             .any(|event| matches!(event, GgrsEvent::Disconnected { addr } if *addr == spec_addr)));
+    }
+
+    #[test]
+    fn multiple_disconnects_before_advance_rollback_to_earliest_frame() {
+        let addrs: [SocketAddr; 3] = [
+            "127.0.0.1:12360".parse().unwrap(),
+            "127.0.0.1:12361".parse().unwrap(),
+            "127.0.0.1:12362".parse().unwrap(),
+        ];
+        let mut players = PlayerRegistry::new();
+        for (handle, addr) in addrs.iter().enumerate() {
+            players
+                .handles
+                .insert(handle as PlayerHandle, PlayerType::Remote(*addr));
+            let endpoint = UdpProtocol::new(
+                vec![handle as PlayerHandle],
+                *addr,
+                3,
+                0,
+                Duration::from_millis(2000),
+                Duration::from_millis(500),
+                60,
+                DesyncDetection::Off,
+            );
+            players.remotes.insert(*addr, endpoint);
+        }
+        let mut session = P2PSession::<TestConfig>::new(
+            3,
+            8,
+            Box::new(NoopSocket),
+            players,
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            false,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        for frame in 0..=11 {
+            for handle in 0..3 {
+                assert_eq!(
+                    session.sync_layer.add_remote_input(
+                        handle,
+                        PlayerInput::new(frame, (frame as u8).wrapping_add(handle as u8)),
+                    ),
+                    frame
+                );
+                session.local_connect_status[handle].last_frame = frame;
+            }
+            let req = session.sync_layer.save_current_state();
+            if let GgrsRequest::SaveGameState { cell, frame: saved } = req {
+                cell.save(saved, Some(()), Some(saved as u128));
+            }
+            session.sync_layer.advance_frame();
+        }
+        assert_eq!(session.sync_layer.current_frame(), 12);
+
+        session.disconnect_player_at_frame(0, 8);
+        assert_eq!(session.disconnect_frame, 9);
+        session.disconnect_player_at_frame(1, 10);
+        assert_eq!(
+            session.disconnect_frame, 9,
+            "a later disconnect must not overwrite the earliest rollback frame"
+        );
+
+        let mut requests = Vec::new();
+        session
+            .handle_rollback_and_save(11, &mut requests)
+            .expect("rollback should reconcile both disconnects from the earliest frame");
+        assert_eq!(session.disconnect_frame, NULL_FRAME);
+        assert_eq!(session.sync_layer.current_frame(), 12);
+        let loaded = requests.iter().find_map(|request| match request {
+            GgrsRequest::LoadGameState { frame, .. } => Some(*frame),
+            _ => None,
+        });
+        assert_eq!(loaded, Some(9));
+        let replayed: Vec<_> = requests
+            .iter()
+            .filter_map(|request| match request {
+                GgrsRequest::AdvanceFrame { inputs } => Some(inputs.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replayed.len(), 3, "frames 9, 10 and 11 must be replayed");
+        for (offset, inputs) in replayed.iter().enumerate() {
+            let frame = 9 + offset as Frame;
+            assert_eq!(inputs[0].1, InputStatus::Disconnected);
+            assert_eq!(
+                inputs[1].1,
+                if frame <= 10 {
+                    InputStatus::Confirmed
+                } else {
+                    InputStatus::Disconnected
+                }
+            );
+            assert_eq!(inputs[2].1, InputStatus::Confirmed);
+        }
     }
 
     #[test]
