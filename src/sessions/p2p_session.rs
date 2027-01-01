@@ -1298,8 +1298,12 @@ impl<T: Config> P2PSession<T> {
                     input_map.insert(handle, *input);
                 }
                 debug_assert_eq!(self.input_history.len(), self.next_spectator_frame as usize);
-                self.input_history[frame as usize] =
-                    InputBytes::from_inputs::<T>(self.num_players, &input_map);
+                let mut entry = InputBytes::from_inputs::<T>(self.num_players, &input_map);
+                // All-blank frames (for example when every player is
+                // disconnected after a cutoff) have no input frame, but the
+                // history entry still needs its frame for stream continuity.
+                entry.frame = frame;
+                self.input_history[frame as usize] = entry;
             }
 
             // A spectator that already received a changed frame cannot roll
@@ -1375,8 +1379,9 @@ impl<T: Config> P2PSession<T> {
 
             if self.late_spectators {
                 debug_assert_eq!(self.input_history.len(), self.next_spectator_frame as usize);
-                self.input_history
-                    .push(InputBytes::from_inputs::<T>(self.num_players, &input_map));
+                let mut entry = InputBytes::from_inputs::<T>(self.num_players, &input_map);
+                entry.frame = self.next_spectator_frame;
+                self.input_history.push(entry);
             } else {
                 // send it to all spectators
                 for endpoint in self.player_reg.spectators.values_mut() {
@@ -2799,6 +2804,136 @@ mod tests {
             .event_queue
             .iter()
             .any(|event| matches!(event, GgrsEvent::Disconnected { addr } if *addr == spec_addr)));
+    }
+
+    #[test]
+    fn disconnect_rollback_streams_repaired_all_blank_history() {
+        let addr0: SocketAddr = "127.0.0.1:12355".parse().unwrap();
+        let addr1: SocketAddr = "127.0.0.1:12356".parse().unwrap();
+        let spec_addr: SocketAddr = "127.0.0.1:12357".parse().unwrap();
+        let mut players = PlayerRegistry::new();
+        players.handles.insert(0, PlayerType::Remote(addr0));
+        players.handles.insert(1, PlayerType::Remote(addr1));
+        for (handle, addr) in [(0, addr0), (1, addr1)] {
+            let endpoint = UdpProtocol::new(
+                vec![handle],
+                addr,
+                2,
+                0,
+                Duration::from_millis(2000),
+                Duration::from_millis(500),
+                60,
+                DesyncDetection::Off,
+            );
+            players.remotes.insert(addr, endpoint);
+        }
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let mut session = P2PSession::<TestConfig>::new(
+            2,
+            8,
+            Box::new(RecordingSocket { sent: sent.clone() }),
+            players,
+            false,
+            DesyncDetection::Off,
+            0,
+            60,
+            true,
+            Duration::from_millis(2000),
+            Duration::from_millis(500),
+        );
+        session.state = SessionState::Running;
+        for frame in 0..=10 {
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_remote_input(0, PlayerInput::new(frame, frame as u8)),
+                frame
+            );
+            assert_eq!(
+                session
+                    .sync_layer
+                    .add_remote_input(1, PlayerInput::new(frame, frame as u8)),
+                frame
+            );
+            session.local_connect_status[0].last_frame = frame;
+            session.local_connect_status[1].last_frame = frame;
+            let req = session.sync_layer.save_current_state();
+            if let GgrsRequest::SaveGameState { cell, frame: saved } = req {
+                cell.save(saved, Some(()), Some(saved as u128));
+            }
+            session.sync_layer.advance_frame();
+        }
+        session.send_confirmed_inputs_to_spectators(10);
+        assert_eq!(session.next_spectator_frame, 11);
+
+        session.add_spectator(spec_addr).unwrap();
+        let status = session.local_connect_status.clone();
+        let spec = session.player_reg.spectators.get_mut(&spec_addr).unwrap();
+        spec.mark_running_for_test();
+        // The lagging spectator already acknowledged frame 8, so the next
+        // streamed frame must continue at frame 9.
+        spec.send_input_bytes(
+            InputBytes {
+                frame: 8,
+                bytes: vec![0, 0],
+            },
+            &status,
+        );
+        spec.handle_message(&Message {
+            header: crate::network::messages::MessageHeader { magic: 0 },
+            body: MessageBody::InputAck(crate::network::messages::InputAck { ack_frame: 8 }),
+        });
+        session.spectator_cursors.insert(spec_addr, 9);
+        session.sync_layer.set_last_confirmed_frame(10, false);
+
+        session.disconnect_player_at_frame(0, 8);
+        session.disconnect_player_at_frame(1, 8);
+        assert_eq!(session.disconnect_frame, 9);
+        let mut requests = Vec::new();
+        session
+            .handle_rollback_and_save(10, &mut requests)
+            .expect("all-remote rollback should repair all-blank history");
+        for frame in 9..=10 {
+            assert_eq!(
+                session.input_history[frame as usize].frame, frame,
+                "repaired all-blank history entry must keep its frame number"
+            );
+            assert!(session.input_history[frame as usize]
+                .bytes
+                .iter()
+                .all(|&byte| byte == 0));
+        }
+        assert!(session.player_reg.spectators[&spec_addr].is_running());
+
+        sent.lock().unwrap().clear();
+        session.stream_history_to_spectators();
+        let sent = sent.lock().unwrap();
+        let input_packets: Vec<(Frame, Vec<Vec<u8>>)> = sent
+            .iter()
+            .filter_map(|msg| match &msg.body {
+                MessageBody::Input(body) => {
+                    let blank = [0u8, 0u8];
+                    let decoded = crate::network::compression::decode(&blank, &body.bytes).unwrap();
+                    Some((body.start_frame, decoded))
+                }
+                _ => None,
+            })
+            .collect();
+        let frames: Vec<Frame> = input_packets.iter().map(|(f, _)| *f).collect();
+        assert!(
+            frames.contains(&9),
+            "repaired frame 9 must stream, got {frames:?}"
+        );
+        assert!(
+            !frames.contains(&NULL_FRAME),
+            "repaired all-blank history must not stream at NULL_FRAME"
+        );
+        assert!(
+            input_packets
+                .iter()
+                .any(|(start, decoded)| *start == 9 && decoded.len() == 2),
+            "one packet must stream repaired frames 9 and 10: {input_packets:?}"
+        );
     }
 
     #[test]

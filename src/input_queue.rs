@@ -106,7 +106,10 @@ impl<T: Config> InputQueue<T> {
         let Some(fill_start) = self.last_added_frame.checked_add(1) else {
             return false;
         };
-        if fill_start.checked_add(fill_count - 1).is_none() {
+        // The fills occupy `fill_start..=fill_start + fill_count - 1`; the
+        // next real input lands at `fill_start + fill_count`, which must also
+        // be representable.
+        if fill_start.checked_add(fill_count).is_none() {
             return false;
         }
         // The fills plus the next input must all fit in the circular queue.
@@ -553,6 +556,22 @@ mod input_queue_tests {
         let mut queue = InputQueue::<TestConfig>::new();
         let (_, status) = queue.input(Frame::MAX);
         assert_eq!(status, InputStatus::Predicted);
+    }
+
+    #[test]
+    fn test_can_set_frame_delay_requires_representable_next_input_frame() {
+        let mut queue = InputQueue::<TestConfig>::new();
+        queue.first_frame = false;
+        queue.last_user_frame = Frame::MAX - 2;
+        queue.last_added_frame = Frame::MAX - 1;
+        queue.head = 1;
+        queue.tail = 0;
+        queue.length = 1;
+        queue.inputs[0] = PlayerInput::new(Frame::MAX - 1, TestInput { inp: 7 });
+        // A one-frame fill fits at Frame::MAX, but the following real input
+        // would overflow the frame limit.
+        assert!(!queue.can_set_frame_delay(2));
+        assert!(queue.can_set_frame_delay(1));
     }
 
     #[test]
