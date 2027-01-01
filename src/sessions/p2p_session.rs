@@ -298,10 +298,10 @@ impl<T: Config> P2PSession<T> {
     ///
     /// # Errors
     /// - Returns [`InvalidRequest`] if a local input is missing for any registered local player,
-    ///   if the session has reached the maximum frame number, if a peer-reported disconnect
+    ///   if the session has reached the maximum frame number, or if a peer-reported disconnect
     ///   cannot be reconciled (because the required rollback state is no longer available or the
-    ///   session is in lockstep mode), or if a rollback would change inputs already published to
-    ///   spectators.
+    ///   session is in lockstep mode). A successful advance may repair retained late-spectator
+    ///   history and disconnect spectators whose already-published inputs changed.
     /// - Returns [`NotSynchronized`] if the session is not yet synchronized with remote peers.
     /// - Returns [`PredictionThreshold`] (rollback mode only) if the remote peer is too far behind.
     ///
@@ -1315,17 +1315,36 @@ impl<T: Config> P2PSession<T> {
                 })
                 .collect();
             for addr in stale_spectators {
-                if let Some(endpoint) = self.player_reg.spectators.get_mut(&addr) {
-                    endpoint.disconnect();
-                }
+                self.disconnect_spectator_and_notify(addr);
             }
         } else {
             // Without retained history every running spectator has consumed
             // the changed frames and cannot be resynchronized in place.
-            for endpoint in self.player_reg.spectators.values_mut() {
-                if endpoint.is_running() {
-                    endpoint.disconnect();
-                }
+            let running_spectators: Vec<T::Address> = self
+                .player_reg
+                .spectators
+                .iter()
+                .filter(|(_, endpoint)| endpoint.is_running())
+                .map(|(addr, _)| addr.clone())
+                .collect();
+            for addr in running_spectators {
+                self.disconnect_spectator_and_notify(addr);
+            }
+        }
+    }
+
+    fn disconnect_spectator_and_notify(&mut self, addr: T::Address) {
+        let was_running = match self.player_reg.spectators.get_mut(&addr) {
+            Some(endpoint) if endpoint.is_running() => {
+                endpoint.disconnect();
+                true
+            }
+            _ => false,
+        };
+        if was_running {
+            self.event_queue.push_back(GgrsEvent::Disconnected { addr });
+            while self.event_queue.len() > MAX_EVENT_QUEUE_SIZE {
+                self.event_queue.pop_front();
             }
         }
     }
@@ -2735,6 +2754,14 @@ mod tests {
         assert_eq!(session.disconnect_frame, NULL_FRAME);
         assert!(!session.player_reg.spectators[&stale_addr].is_running());
         assert!(session.player_reg.spectators[&fresh_addr].is_running());
+        assert!(session
+            .event_queue
+            .iter()
+            .any(|event| matches!(event, GgrsEvent::Disconnected { addr } if *addr == stale_addr)));
+        assert!(!session
+            .event_queue
+            .iter()
+            .any(|event| matches!(event, GgrsEvent::Disconnected { addr } if *addr == fresh_addr)));
     }
 
     #[test]
@@ -2768,6 +2795,10 @@ mod tests {
             .expect("rollback should proceed after disconnecting live spectators");
         assert_eq!(session.disconnect_frame, NULL_FRAME);
         assert!(!session.player_reg.spectators[&spec_addr].is_running());
+        assert!(session
+            .event_queue
+            .iter()
+            .any(|event| matches!(event, GgrsEvent::Disconnected { addr } if *addr == spec_addr)));
     }
 
     #[test]

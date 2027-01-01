@@ -389,6 +389,56 @@ mod tests {
     }
 
     #[test]
+    fn spectator_reports_frames_after_lowered_cutoff_as_disconnected() {
+        let mut session = session();
+        session.state = SessionState::Running;
+        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        session.host.set_peer_connect_status_for_test(
+            0,
+            ConnectionStatus {
+                disconnected: false,
+                last_frame: 10,
+            },
+        );
+        for frame in 0..=10 {
+            session.handle_event(
+                Event::Input {
+                    input: PlayerInput::new(frame, 0u8),
+                    player: 0,
+                },
+                addr,
+            );
+        }
+        // A host lowers the player's cutoff from 10 to 5 after the spectator
+        // already observed up to frame 10.
+        session.host.set_peer_connect_status_for_test(
+            0,
+            ConnectionStatus {
+                disconnected: true,
+                last_frame: 5,
+            },
+        );
+        session.handle_event(
+            Event::Input {
+                input: PlayerInput::new(10, 0u8),
+                player: 0,
+            },
+            addr,
+        );
+
+        let frame5 = session.inputs_at_frame(5).expect("frame 5 input");
+        assert_eq!(frame5[0].1, InputStatus::Confirmed);
+        for frame in 6..=10 {
+            let inputs = session.inputs_at_frame(frame).expect("input");
+            assert_eq!(
+                inputs[0].1,
+                InputStatus::Disconnected,
+                "frame {frame} should be disconnected after cutoff 5"
+            );
+        }
+    }
+
+    #[test]
     fn spectator_input_ingestion_rejects_invalid_players_and_stale_frames() {
         let mut session = session();
         let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();

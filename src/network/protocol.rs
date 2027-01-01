@@ -380,6 +380,15 @@ impl<T: Config> UdpProtocol<T> {
         self.state == ProtocolState::Running
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_peer_connect_status_for_test(
+        &mut self,
+        index: usize,
+        status: ConnectionStatus,
+    ) {
+        self.peer_connect_status[index] = status;
+    }
+
     pub(crate) fn is_handling_message(&self, addr: &T::Address) -> bool {
         self.peer_addr == *addr
     }
@@ -916,12 +925,24 @@ impl<T: Config> UdpProtocol<T> {
         } else {
             // update the peer connection status
             for i in 0..self.peer_connect_status.len() {
-                self.peer_connect_status[i].disconnected = body.peer_connect_status[i].disconnected
-                    || self.peer_connect_status[i].disconnected;
-                self.peer_connect_status[i].last_frame = std::cmp::max(
-                    self.peer_connect_status[i].last_frame,
-                    body.peer_connect_status[i].last_frame,
-                );
+                let incoming = body.peer_connect_status[i];
+                let local = &mut self.peer_connect_status[i];
+                if incoming.disconnected {
+                    // A disconnect may be reported with an earlier cutoff than the
+                    // one we have seen; adopt the lower cutoff and ignore stale
+                    // connected statuses so blank inputs after it are classified
+                    // as Disconnected consistently with the host.
+                    if local.disconnected {
+                        local.last_frame = std::cmp::min(local.last_frame, incoming.last_frame);
+                    } else {
+                        local.last_frame = incoming.last_frame;
+                    }
+                    local.disconnected = true;
+                } else if !local.disconnected {
+                    // Once disconnected, a stale connected status must not raise
+                    // the cutoff or clear the disconnect.
+                    local.last_frame = std::cmp::max(local.last_frame, incoming.last_frame);
+                }
             }
         }
 
@@ -2012,6 +2033,52 @@ mod protocol_tests {
         });
         protocol.handle_message(&resend);
         assert_eq!(protocol.last_recv_frame, 129);
+    }
+
+    #[test]
+    fn disconnect_status_adopts_lower_cutoff_and_stays_disconnected() {
+        let mut protocol = running_protocol(vec![0], 1);
+        let blank = blank_input(&protocol);
+        protocol.peer_connect_status[0] = ConnectionStatus {
+            disconnected: false,
+            last_frame: 10,
+        };
+        let status_message = |status: ConnectionStatus| {
+            input_message(Input {
+                peer_connect_status: vec![status],
+                disconnect_requested: false,
+                start_frame: 0,
+                ack_frame: NULL_FRAME,
+                base_frame: NULL_FRAME,
+                bytes: encode(&blank, [test_input(0)].iter()),
+            })
+        };
+
+        protocol.handle_message(&status_message(ConnectionStatus {
+            disconnected: true,
+            last_frame: 5,
+        }));
+        let status = protocol.peer_connect_status(0);
+        assert!(status.disconnected);
+        assert_eq!(status.last_frame, 5);
+
+        // A stale connected status must not clear the disconnect or raise the cutoff.
+        protocol.handle_message(&status_message(ConnectionStatus {
+            disconnected: false,
+            last_frame: 10,
+        }));
+        let status = protocol.peer_connect_status(0);
+        assert!(status.disconnected);
+        assert_eq!(status.last_frame, 5);
+
+        // A newer disconnect with a higher cutoff keeps the lower cutoff.
+        protocol.handle_message(&status_message(ConnectionStatus {
+            disconnected: true,
+            last_frame: 8,
+        }));
+        let status = protocol.peer_connect_status(0);
+        assert!(status.disconnected);
+        assert_eq!(status.last_frame, 5);
     }
 
     #[test]
