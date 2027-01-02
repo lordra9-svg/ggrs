@@ -223,6 +223,17 @@ impl<T: Config> SyncLayer<T> {
         self.input_queues[player_handle].can_set_frame_delay(delay)
     }
 
+    /// Number of gap-fill inputs a delay change would commit, or `None` if it
+    /// cannot be represented.
+    pub(crate) fn frame_delay_increase(
+        &self,
+        player_handle: PlayerHandle,
+        delay: usize,
+    ) -> Option<usize> {
+        assert!(player_handle < self.num_players as PlayerHandle);
+        self.input_queues[player_handle].frame_delay_increase(delay)
+    }
+
     pub(crate) fn set_frame_delay(&mut self, player_handle: PlayerHandle, delay: usize) {
         assert!(player_handle < self.num_players as PlayerHandle);
         self.input_queues[player_handle].set_frame_delay(delay);

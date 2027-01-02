@@ -3,7 +3,9 @@ use crate::frame_info::PlayerInput;
 use crate::input_queue::MAX_INPUT_DELAY;
 use crate::network::messages::ConnectionStatus;
 use crate::network::network_stats::NetworkStats;
-use crate::network::protocol::{InputBytes, UdpProtocol, MAX_CHECKSUM_HISTORY_SIZE};
+use crate::network::protocol::{
+    InputBytes, UdpProtocol, MAX_CHECKSUM_HISTORY_SIZE, PENDING_OUTPUT_SIZE,
+};
 use crate::sessions::builder::MAX_EVENT_QUEUE_SIZE;
 use crate::sync_layer::SyncLayer;
 use crate::DesyncDetection;
@@ -630,12 +632,14 @@ impl<T: Config> P2PSession<T> {
     /// When increasing delay, the last known input is replicated to fill the created gap when the
     /// next input is added, so changing the delay again before then replaces the pending gap.
     /// Delays larger than the internal input queue are rejected, as is a delay increase whose
-    /// gap-fill inputs plus next input cannot fit alongside the already queued inputs.
+    /// gap-fill inputs plus next input cannot fit alongside the already queued inputs or would
+    /// overflow a running peer's unacknowledged-input window.
     ///
     /// # Errors
     /// - Returns [`InvalidRequest`] if the handle does not refer to a local player.
-    /// - Returns [`InvalidRequest`] if the delay exceeds the internal input queue or cannot fit
-    ///   alongside already queued inputs.
+    /// - Returns [`InvalidRequest`] if the delay exceeds the internal input queue, cannot fit
+    ///   alongside already queued inputs, or would overflow a running peer's pending-output
+    ///   window with the gap fills it would send.
     ///
     /// [`InvalidRequest`]: GgrsError::InvalidRequest
     pub fn set_input_delay(
@@ -673,6 +677,49 @@ impl<T: Config> P2PSession<T> {
                             "Input delay {delay} does not fit in the input queue after the already queued inputs."
                         ),
                     });
+                }
+                let fill_count = self
+                    .sync_layer
+                    .frame_delay_increase(player_handle, delay)
+                    .ok_or_else(|| GgrsError::InvalidRequest {
+                        info: format!("Input delay {delay} cannot be represented for this player."),
+                    })?;
+                // Once a player has stored inputs, an accepted delay increase
+                // sends every gap fill to each running remote. The endpoint
+                // reports `Disconnected` when an input is sent while
+                // `PENDING_OUTPUT_SIZE` inputs are already unacknowledged, so
+                // reject increases that would overflow that window. Keep room
+                // for the fills, the next input, the current tick's sends
+                // (about one second at low FPS), and inputs sent before an
+                // acknowledgement returns.
+                if fill_count > 0 {
+                    const MIN_ACK_HEADROOM: usize = 8;
+                    const LAG_HEADROOM: usize = 2;
+                    let min_headroom = fill_count
+                        .saturating_add(1)
+                        .saturating_add(LAG_HEADROOM)
+                        .saturating_add(MIN_ACK_HEADROOM);
+                    let headroom = if self.player_reg.remotes.is_empty() {
+                        min_headroom
+                    } else {
+                        min_headroom.max(self.fps.max(1).div_ceil(16))
+                    };
+                    let pending_max = self
+                        .player_reg
+                        .remotes
+                        .values()
+                        .filter(|remote| remote.is_running())
+                        .map(|remote| remote.pending_output_len())
+                        .max();
+                    if let Some(pending_max) = pending_max {
+                        if pending_max.saturating_add(headroom) > PENDING_OUTPUT_SIZE {
+                            return Err(GgrsError::InvalidRequest {
+                                info: format!(
+                                    "Input delay {delay} would add {fill_count} pending inputs to the peer's {PENDING_OUTPUT_SIZE}-frame window."
+                                ),
+                            });
+                        }
+                    }
                 }
                 self.sync_layer.set_frame_delay(player_handle, delay);
 
@@ -3467,6 +3514,68 @@ mod tests {
             })
             .expect("an input message should be sent");
         assert_eq!(input.start_frame, 118);
+    }
+
+    #[test]
+    fn set_input_delay_rejects_increase_that_overflows_pending_output() {
+        let (mut session, sent, addr) = recording_session(2, 0, &[0]);
+        // Advance ten frames with no acknowledgements, leaving ten inputs
+        // unacknowledged on the running peer endpoint.
+        // Advance eight frames; the remote's inputs are not provided, so the
+        // session predicts them and the endpoint keeps every sent input
+        // unacknowledged.
+        for frame in 0..8 {
+            session
+                .pending_local_inputs
+                .insert(0, PlayerInput::new(frame, frame as u8));
+            let requests = session
+                .advance_frame_after_poll()
+                .expect("frame should advance");
+            for request in requests {
+                if let GgrsRequest::SaveGameState { cell, frame } = request {
+                    cell.save(frame, Some(()), None);
+                }
+            }
+        }
+        assert_eq!(session.sync_layer.current_frame(), 8);
+        assert_eq!(
+            session
+                .player_reg
+                .remotes
+                .get(&addr)
+                .unwrap()
+                .pending_output_len(),
+            8
+        );
+
+        // 118 fills plus the next input and headroom would push the peer past
+        // the pending-output window and disconnect it.
+        let error = session
+            .set_input_delay(0, 118)
+            .expect_err("delay increase that overflows the pending window must be rejected");
+        assert!(matches!(error, GgrsError::InvalidRequest { .. }));
+
+        // A small increase still fits; the next frame reaches the peer and the
+        // session stays connected.
+        assert!(session.set_input_delay(0, 2).is_ok());
+        session
+            .pending_local_inputs
+            .insert(0, PlayerInput::new(8, 2u8));
+        session
+            .advance_frame_after_poll()
+            .expect("next frame should advance");
+        let endpoint = session.player_reg.remotes.get(&addr).unwrap();
+        assert!(endpoint.is_running());
+        assert!(endpoint.pending_output_len() <= PENDING_OUTPUT_SIZE);
+        assert!(!session
+            .event_queue
+            .iter()
+            .any(|event| matches!(event, GgrsEvent::Disconnected { .. })));
+        assert!(sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|msg| matches!(msg.body, MessageBody::Input(_))));
     }
 
     #[test]

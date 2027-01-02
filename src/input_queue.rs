@@ -91,29 +91,37 @@ impl<T: Config> InputQueue<T> {
             .max(0) as usize
     }
 
-    /// Returns true if the queue has room for the fills and next input of a delay change.
-    pub(crate) fn can_set_frame_delay(&self, delay: usize) -> bool {
+    /// Returns the number of gap-fill inputs a delay change to `delay` would
+    /// commit ahead of the next input, or `None` if the change is not
+    /// representable. Before the first input is stored, a valid delay needs no
+    /// committed fills and returns `Some(0)`.
+    pub(crate) fn frame_delay_increase(&self, delay: usize) -> Option<usize> {
         if self.last_added_frame == NULL_FRAME {
-            return delay <= MAX_INPUT_DELAY;
+            return (delay <= MAX_INPUT_DELAY).then_some(0);
         }
         let effective_delay = self.effective_delay();
         if delay <= effective_delay {
-            return true;
+            return Some(0);
         }
-        let Ok(fill_count) = i32::try_from(delay - effective_delay) else {
-            return false;
-        };
-        let Some(fill_start) = self.last_added_frame.checked_add(1) else {
-            return false;
-        };
+        let fill_count = i32::try_from(delay - effective_delay).ok()?;
+        let fill_start = self.last_added_frame.checked_add(1)?;
         // The fills occupy `fill_start..=fill_start + fill_count - 1`; the
         // next real input lands at `fill_start + fill_count`, which must also
         // be representable.
-        if fill_start.checked_add(fill_count).is_none() {
+        fill_start.checked_add(fill_count)?;
+        usize::try_from(fill_count).ok()
+    }
+
+    /// Returns true if the queue has room for the fills and next input of a delay change.
+    pub(crate) fn can_set_frame_delay(&self, delay: usize) -> bool {
+        let Some(fill_count) = self.frame_delay_increase(delay) else {
             return false;
+        };
+        if fill_count == 0 {
+            return true;
         }
         // The fills plus the next input must all fit in the circular queue.
-        self.length.saturating_add(fill_count as usize) < INPUT_QUEUE_LENGTH
+        self.length.saturating_add(fill_count) < INPUT_QUEUE_LENGTH
     }
 
     /// Changes the frame delay. Any gap-fill inputs this creates are only committed when the

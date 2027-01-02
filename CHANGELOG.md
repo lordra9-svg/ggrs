@@ -13,6 +13,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: padded input packets with trailing bytes are dropped instead of retaining oversized decode references for later delta-encoded packets
 - fix: input batches are encoded as the largest leading prefix that fits the receiver's decoded-size limit, and a single oversized input reports one disconnect instead of queueing an undecodable packet
 - fix: input batches are also limited so the serialized input message fits the bundled socket's receive buffer, leaving excess inputs pending and always sending at least one input for custom sockets with larger datagrams
+- fix: when an input batch exceeds the socket receive buffer, the largest fitting prefix is found by binary search instead of re-encoding every shorter candidate
 - fix: a remote input rejected by the session queue rewinds the protocol acknowledgement so the sender keeps it pending and retransmits it, instead of losing the acknowledged frame and stalling the player
 - fix: rewinding a rejected remote input also lowers acknowledgements carried by queued retry packets, so a retry cannot make the sender drop the rejected frame
 - fix: a peer-reported disconnect lowers the local last-received input frame to the agreed disconnect frame, so resimulation treats that player as disconnected from the same frame as peers
@@ -69,6 +70,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: input-queue delay-gap fill and queue-head arithmetic guard against overflowing at the frame limit
 - fix: increasing input delay mid-session when existing queued inputs leave no room for the delay gap drops the input instead of overflowing the circular input queue
 - fix: set_input_delay now rejects a delay increase that does not fit alongside queued inputs, instead of sending fill inputs and leaving the player unable to submit further inputs
+- fix: set_input_delay also rejects a mid-session delay increase whose gap fills would overflow a running peer's unacknowledged-input window and disconnect it
 - fix: changing the input delay more than once before the next input no longer sends gap-fill inputs to peers that the local queue never commits, which desynchronized the peers
 - fix: startup blank delay-fill prefixes synthesized by remote input queues are not sent to peers, preserving fills that share a frame with another local player's real input, so high input delay does not exhaust the pending-output window
 - fix: disconnect-driven rollbacks that change already-published spectator inputs repair retained late-spectator history, disconnect stale live spectators while emitting `Disconnected` events, and keep match progression, while rollbacks at the next unpublished frame still proceed
