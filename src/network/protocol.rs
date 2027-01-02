@@ -6,6 +6,7 @@ use crate::network::messages::{
     ChecksumReport, ConnectionStatus, Input, InputAck, Message, MessageBody, MessageHeader,
     QualityReply, QualityReport, SyncReply, SyncRequest,
 };
+use crate::network::udp_socket::RECV_BUFFER_SIZE;
 use crate::time_sync::TimeSync;
 use crate::{
     Config, DesyncDetection, Frame, GgrsError, NonBlockingSocket, PlayerHandle, NULL_FRAME,
@@ -605,6 +606,7 @@ impl<T: Config> UdpProtocol<T> {
             // acknowledged.
             let mut selected_bytes = 0usize;
             let mut selected_count = 0usize;
+            let mut prefix_decoded_bytes = Vec::with_capacity(PENDING_OUTPUT_SIZE);
             for pending in &self.pending_output {
                 let item_bytes = 4usize.saturating_add(pending.bytes.len());
                 let Some(next_total) = selected_bytes.checked_add(item_bytes) else {
@@ -615,6 +617,7 @@ impl<T: Config> UdpProtocol<T> {
                 }
                 selected_bytes = next_total;
                 selected_count += 1;
+                prefix_decoded_bytes.push(selected_bytes);
             }
             if selected_count == 0 {
                 warn!(
@@ -629,13 +632,36 @@ impl<T: Config> UdpProtocol<T> {
                 return;
             }
 
-            body.bytes = encode(
-                &self.last_acked_input.bytes,
-                self.pending_output
-                    .iter()
-                    .take(selected_count)
-                    .map(|gi| &gi.bytes),
-            );
+            body.ack_frame = self.last_recv_frame;
+            body.disconnect_requested = self.state == ProtocolState::Disconnected;
+            connect_status.clone_into(&mut body.peer_connect_status);
+
+            // Also bound the encoded prefix so the full serialized message fits
+            // in the bundled socket's receive buffer, which drops larger
+            // datagrams. The overhead is the serialized message size with an
+            // empty input payload; always send at least one input so custom
+            // sockets with larger datagrams keep working.
+            let overhead = bincode::serialized_size(&Message {
+                header: MessageHeader { magic: self.magic },
+                body: MessageBody::Input(body.clone()),
+            })
+            .expect("input serialization failed");
+            let max_encoded_bytes = (RECV_BUFFER_SIZE as u64).saturating_sub(overhead);
+            let mut count = selected_count;
+            let (selected_count, encoded) = loop {
+                // RLE encoding of a shorter prefix is not necessarily a prefix
+                // of the longer encoding, so re-encode each candidate.
+                let encoded = encode(
+                    &self.last_acked_input.bytes,
+                    self.pending_output.iter().take(count).map(|gi| &gi.bytes),
+                );
+                if count == 1 || encoded.len() as u64 <= max_encoded_bytes {
+                    break (count, encoded);
+                }
+                count -= 1;
+            };
+            body.bytes = encoded;
+            let selected_bytes = prefix_decoded_bytes[selected_count - 1];
             trace!(
                 "Encoded {} bytes from {} of {} pending output(s) into {} bytes",
                 selected_bytes,
@@ -643,10 +669,6 @@ impl<T: Config> UdpProtocol<T> {
                 self.pending_output.len(),
                 body.bytes.len()
             );
-
-            body.ack_frame = self.last_recv_frame;
-            body.disconnect_requested = self.state == ProtocolState::Disconnected;
-            connect_status.clone_into(&mut body.peer_connect_status);
 
             self.queue_message(MessageBody::Input(body));
         }
@@ -1624,6 +1646,18 @@ mod protocol_tests {
         bincode::serialize(&TestInput { inp }).unwrap()
     }
 
+    fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (state >> 33) as u8
+            })
+            .collect()
+    }
+
     #[test]
     fn resent_first_inputs_are_accepted() {
         // Until the sender hears our first ack, it resends everything from its first input, still
@@ -1878,11 +1912,14 @@ mod protocol_tests {
     fn pending_output_encodes_only_the_prefix_that_decodes_under_the_limit() {
         let mut protocol = running_protocol(vec![0], 1);
         let status = vec![ConnectionStatus::default()];
+        // Alternating all-zero and all-255 inputs keep the delta-encoded
+        // stream compressible so only the decoded-size limit is exercised.
+        let frame_input = |frame: Frame| vec![if frame % 2 == 0 { 0 } else { 255 }; 20_000];
         for frame in 0..64 {
             protocol.send_input_bytes(
                 InputBytes {
                     frame,
-                    bytes: vec![frame as u8; 20_000],
+                    bytes: frame_input(frame),
                 },
                 &status,
             );
@@ -1898,7 +1935,10 @@ mod protocol_tests {
         let blank = InputBytes::zeroed::<TestConfig>(1).bytes;
         let decoded = decode(&blank, &input.bytes).expect("decode bounded prefix");
         assert_eq!(decoded.len(), first_len);
-        assert!(decoded.iter().all(|input| input.len() == 20_000));
+        assert!(decoded
+            .iter()
+            .enumerate()
+            .all(|(i, input)| input == &frame_input(i as Frame)));
 
         // Acknowledging the prefix leaves the rest pending; the next resend is
         // encoded against the acknowledged frame that the receiver retains.
@@ -1911,13 +1951,102 @@ mod protocol_tests {
             other => panic!("expected an input message, got {other:?}"),
         };
         assert_eq!(input.start_frame, first_len as Frame);
-        let reference = vec![ack_frame as u8; 20_000];
+        let reference = frame_input(ack_frame);
         let decoded = decode(&reference, &input.bytes).expect("decode remaining inputs");
         assert_eq!(decoded.len(), 64 - first_len);
         assert!(decoded
             .iter()
             .enumerate()
-            .all(|(i, input)| input == &vec![(first_len + i) as u8; 20_000]));
+            .all(|(i, input)| input == &frame_input((first_len + i) as Frame)));
+    }
+
+    #[test]
+    fn pending_output_fits_the_socket_receive_buffer() {
+        let mut protocol = running_protocol(vec![0], 1);
+        let status = vec![ConnectionStatus::default()];
+        let inputs: Vec<Vec<u8>> = (0..64)
+            .map(|frame| pseudo_random_bytes(0x9e37_79b9_7f4a_7c15 ^ frame, 80))
+            .collect();
+        for (frame, bytes) in inputs.iter().enumerate() {
+            protocol.send_input_bytes(
+                InputBytes {
+                    frame: frame as Frame,
+                    bytes: bytes.clone(),
+                },
+                &status,
+            );
+        }
+        assert_eq!(protocol.pending_output_len(), 64);
+
+        let msg = protocol
+            .send_queue
+            .back()
+            .expect("queued input message after sends");
+        assert!(bincode::serialize(msg).unwrap().len() <= RECV_BUFFER_SIZE);
+        assert!(bincode::serialized_size(msg).unwrap() <= RECV_BUFFER_SIZE as u64);
+        let input = match &msg.body {
+            MessageBody::Input(input) => input,
+            other => panic!("expected an input message, got {other:?}"),
+        };
+        let blank = InputBytes::zeroed::<TestConfig>(1).bytes;
+        let decoded = decode(&blank, &input.bytes).expect("decode bounded prefix");
+        assert!(!decoded.is_empty());
+        assert!(decoded.len() < inputs.len());
+        assert_eq!(decoded, inputs[..decoded.len()]);
+
+        // Acknowledging the prefix leaves the rest pending; the next batch must
+        // also fit in the socket receive buffer and decode against the acked input.
+        let acked_count = decoded.len();
+        protocol.on_input_ack(InputAck {
+            ack_frame: acked_count as Frame - 1,
+        });
+        assert_eq!(protocol.pending_output_len(), 64 - acked_count);
+        protocol.send_pending_output(&status);
+        let msg = protocol
+            .send_queue
+            .back()
+            .expect("queued retry input message");
+        assert!(bincode::serialize(msg).unwrap().len() <= RECV_BUFFER_SIZE);
+        assert!(bincode::serialized_size(msg).unwrap() <= RECV_BUFFER_SIZE as u64);
+        let input = match &msg.body {
+            MessageBody::Input(input) => input,
+            other => panic!("expected an input message, got {other:?}"),
+        };
+        let reference = &inputs[acked_count - 1];
+        let decoded_next = decode(reference, &input.bytes).expect("decode remaining prefix");
+        assert!(!decoded_next.is_empty());
+        assert_eq!(
+            decoded_next,
+            inputs[acked_count..acked_count + decoded_next.len()]
+        );
+    }
+
+    #[test]
+    fn single_input_over_socket_receive_buffer_is_still_sent() {
+        let mut protocol = running_protocol(vec![0], 1);
+        let status = vec![ConnectionStatus::default()];
+        let bytes = pseudo_random_bytes(0x1234_5678_9abc_def0, 5000);
+        protocol.send_input_bytes(
+            InputBytes {
+                frame: 0,
+                bytes: bytes.clone(),
+            },
+            &status,
+        );
+
+        assert_eq!(protocol.pending_output_len(), 1);
+        let msg = protocol
+            .send_queue
+            .back()
+            .expect("queued input message for oversized single input");
+        assert!(bincode::serialize(msg).unwrap().len() > RECV_BUFFER_SIZE);
+        let input = match &msg.body {
+            MessageBody::Input(input) => input,
+            other => panic!("expected an input message, got {other:?}"),
+        };
+        let blank = InputBytes::zeroed::<TestConfig>(1).bytes;
+        let decoded = decode(&blank, &input.bytes).expect("decode single input");
+        assert_eq!(decoded, vec![bytes]);
     }
 
     #[test]
