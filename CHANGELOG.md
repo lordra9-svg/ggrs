@@ -12,6 +12,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: input packets are no longer thrown away when a peer resends from its first input before hearing an ack (with input delay above 0), or when it encodes against an input more than `2 * max_prediction` frames old (on slow connections)
 - fix: padded input packets with trailing bytes are dropped instead of retaining oversized decode references for later delta-encoded packets
 - fix: input batches are encoded as the largest leading prefix that fits the receiver's decoded-size limit, and a single oversized input reports one disconnect instead of queueing an undecodable packet
+- fix: input batches are also limited so the serialized input message fits the bundled socket's receive buffer, leaving excess inputs pending and always sending at least one input for custom sockets with larger datagrams
 - fix: a remote input rejected by the session queue rewinds the protocol acknowledgement so the sender keeps it pending and retransmits it, instead of losing the acknowledged frame and stalling the player
 - fix: rewinding a rejected remote input also lowers acknowledgements carried by queued retry packets, so a retry cannot make the sender drop the rejected frame
 - fix: a peer-reported disconnect lowers the local last-received input frame to the agreed disconnect frame, so resimulation treats that player as disconnected from the same frame as peers
