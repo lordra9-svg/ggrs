@@ -85,6 +85,29 @@ fn test_advance_frames_with_delayed_input() -> Result<(), GgrsError> {
 }
 
 #[test]
+fn test_max_prediction_beyond_frame_limit_is_rejected() {
+    let result = SessionBuilder::<StubConfig>::new()
+        .with_max_prediction_window(i32::MAX as usize + 1)
+        .start_synctest_session();
+    assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+}
+
+#[test]
+fn test_input_delay_plus_check_distance_beyond_queue_is_rejected() {
+    // Default check distance is 2: delay 124 + 2 = 126 fits, delay 125 + 2 = 127 does not.
+    assert!(matches!(
+        SessionBuilder::<StubConfig>::new()
+            .with_input_delay(125)
+            .start_synctest_session(),
+        Err(GgrsError::InvalidRequest { .. })
+    ));
+    assert!(SessionBuilder::<StubConfig>::new()
+        .with_input_delay(124)
+        .start_synctest_session()
+        .is_ok());
+}
+
+#[test]
 fn test_builder_sparse_saving_errors_for_synctest() {
     let result = SessionBuilder::<StubConfig>::new()
         .with_sparse_saving_mode(true)

@@ -21,6 +21,8 @@ const DEFAULT_CHECK_DISTANCE: usize = 2;
 const DEFAULT_MAX_FRAMES_BEHIND: usize = 10;
 // The amount of frames the spectator advances in a single step if too far behind
 const DEFAULT_CATCHUP_SPEED: usize = 1;
+/// Prediction/check windows are converted to the signed `Frame` type.
+const MAX_FRAME_WINDOW: usize = i32::MAX as usize;
 // The amount of events a spectator can buffer; should never be an issue if the user polls the events at every step
 pub(crate) const MAX_EVENT_QUEUE_SIZE: usize = 100;
 
@@ -139,7 +141,8 @@ impl<T: Config> SessionBuilder<T> {
         Ok(())
     }
 
-    /// Change the maximum prediction window. Default is 8.
+    /// Change the maximum prediction window. Default is 8. Values larger than
+    /// `i32::MAX` are rejected when the session starts.
     ///
     /// ## Lockstep mode
     ///
@@ -169,10 +172,11 @@ impl<T: Config> SessionBuilder<T> {
     /// smooth playback may require enough delay to cover network latency plus polling/scheduling
     /// jitter.
     ///
-    /// There is no enforced upper bound, but values above ~8 frames will produce noticeable
-    /// input lag. In rollback mode, setting this higher than `max_prediction_window` is not
-    /// recommended because inputs delayed beyond the prediction window will stall the session.
-    /// Values larger than the internal input queue are rejected when the session starts.
+    /// Values above ~8 frames will produce noticeable input lag. In rollback mode, setting this
+    /// higher than `max_prediction_window` is not recommended because inputs delayed beyond the
+    /// prediction window will stall the session. Values larger than the internal input queue, or
+    /// values whose sum with the prediction window does not fit in the input queue, are rejected
+    /// when the session starts.
     pub fn with_input_delay(mut self, delay: usize) -> Self {
         self.input_delay = delay;
         self
@@ -322,11 +326,34 @@ impl<T: Config> SessionBuilder<T> {
         mut self,
         socket: impl NonBlockingSocket<T::Address> + 'static,
     ) -> Result<P2PSession<T>, GgrsError> {
+        if self.max_prediction > MAX_FRAME_WINDOW {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Max prediction window {} exceeds the maximum of {MAX_FRAME_WINDOW} frames.",
+                    self.max_prediction
+                ),
+            });
+        }
         if self.input_delay > MAX_INPUT_DELAY {
             return Err(GgrsError::InvalidRequest {
                 info: format!(
                     "Input delay {} exceeds the maximum of {MAX_INPUT_DELAY} frames.",
                     self.input_delay
+                ),
+            });
+        }
+        // Lockstep confirmation lags the game frame by one extra tick, so it
+        // needs one more slot than the rollback formula reserves.
+        let queue_limit = if self.max_prediction == 0 {
+            MAX_INPUT_DELAY - 1
+        } else {
+            MAX_INPUT_DELAY
+        };
+        if self.input_delay.saturating_add(self.max_prediction) >= queue_limit {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Input delay {} plus maximum prediction window {} exceeds the input queue capacity.",
+                    self.input_delay, self.max_prediction
                 ),
             });
         }
@@ -431,16 +458,33 @@ impl<T: Config> SessionBuilder<T> {
     ///
     /// # Errors
     /// - Returns [`InvalidRequest`] if `check_distance` is greater than or equal to `max_prediction_window`.
+    /// - Returns [`InvalidRequest`] if `input_delay` plus `check_distance` is too large to fit
+    ///   in the input queue.
     /// - Returns [`InvalidRequest`] if sparse saving is enabled — synctest must save every frame
     ///   to compare checksums across the full check window, so sparse saving is incompatible.
     ///
     /// [`InvalidRequest`]: GgrsError::InvalidRequest
     pub fn start_synctest_session(self) -> Result<SyncTestSession<T>, GgrsError> {
+        if self.max_prediction > MAX_FRAME_WINDOW || self.check_dist > MAX_FRAME_WINDOW {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Prediction/check window exceeds the maximum of {MAX_FRAME_WINDOW} frames."
+                ),
+            });
+        }
         if self.input_delay > MAX_INPUT_DELAY {
             return Err(GgrsError::InvalidRequest {
                 info: format!(
                     "Input delay {} exceeds the maximum of {MAX_INPUT_DELAY} frames.",
                     self.input_delay
+                ),
+            });
+        }
+        if self.input_delay.saturating_add(self.check_dist) >= MAX_INPUT_DELAY {
+            return Err(GgrsError::InvalidRequest {
+                info: format!(
+                    "Input delay {} and check distance {} exceed the input queue capacity.",
+                    self.input_delay, self.check_dist
                 ),
             });
         }

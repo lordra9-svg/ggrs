@@ -4,7 +4,7 @@ use crate::error::GgrsError;
 use crate::frame_info::PlayerInput;
 use crate::network::messages::ConnectionStatus;
 use crate::sync_layer::SyncLayer;
-use crate::{Config, Frame, GgrsRequest, PlayerHandle};
+use crate::{Config, Frame, GgrsRequest, PlayerHandle, NULL_FRAME};
 
 /// A session for verifying that your game logic is deterministic, without any network involvement.
 ///
@@ -109,11 +109,37 @@ impl<T: Config> SyncTestSession<T> {
     /// You should fulfill all requests in the exact order they are provided. Failure to do so will cause panics later.
     ///
     /// # Errors
+    /// - Returns [`InvalidRequest`] if local input is missing, does not fit in the input queue,
+    ///   or the session has reached the maximum frame number.
     /// - Returns [`MismatchedChecksum`] if checksums don't match after resimulation.
     ///
     /// [`Vec<GgrsRequest>`]: GgrsRequest
+    /// [`InvalidRequest`]: GgrsError::InvalidRequest
     /// [`MismatchedChecksum`]: GgrsError::MismatchedChecksum
     pub fn advance_frame(&mut self) -> Result<Vec<GgrsRequest<T>>, GgrsError> {
+        if self.sync_layer.current_frame() == Frame::MAX {
+            return Err(GgrsError::InvalidRequest {
+                info: "Session reached the maximum frame number.".to_owned(),
+            });
+        }
+        // We require inputs for all players before changing any session state:
+        // comparing checksums prunes history and simulates rollbacks, so a
+        // missing-input error must not be returned after that work ran.
+        if self.num_players != self.local_inputs.len() {
+            return Err(GgrsError::InvalidRequest {
+                info: "Missing local input while calling advance_frame().".to_owned(),
+            });
+        }
+        for (&handle, &input) in self.local_inputs.iter() {
+            if !self.sync_layer.can_store_local_input(handle, input) {
+                return Err(GgrsError::InvalidRequest {
+                    info: format!(
+                        "Local input for player {handle} does not fit in the input queue."
+                    ),
+                });
+            }
+        }
+
         let mut requests = Vec::new();
 
         // if we advanced far enough into the game do comparisons and rollbacks
@@ -137,16 +163,16 @@ impl<T: Config> SyncTestSession<T> {
             self.adjust_gamestate(frame_to, &mut requests);
         }
 
-        // we require inputs for all players
-        if self.num_players != self.local_inputs.len() {
-            return Err(GgrsError::InvalidRequest {
-                info: "Missing local input while calling advance_frame().".to_owned(),
-            });
-        }
         // pass all inputs into the sync layer
         for (&handle, &input) in self.local_inputs.iter() {
             // send the input into the sync layer
-            self.sync_layer.add_local_input(handle, input);
+            if self.sync_layer.add_local_input(handle, input) == NULL_FRAME {
+                return Err(GgrsError::InvalidRequest {
+                    info: format!(
+                        "Local input for player {handle} does not fit in the input queue."
+                    ),
+                });
+            }
         }
         // clear local inputs after using them
         self.local_inputs.clear();
@@ -244,5 +270,129 @@ impl<T: Config> SyncTestSession<T> {
             requests.push(GgrsRequest::AdvanceFrame { inputs });
         }
         assert_eq!(self.sync_layer.current_frame(), start_frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PredictRepeatLast;
+    use std::net::SocketAddr;
+
+    struct TestConfig;
+
+    impl Config for TestConfig {
+        type Input = u8;
+        type InputPredictor = PredictRepeatLast;
+        type State = ();
+        type Address = SocketAddr;
+    }
+
+    fn fulfill(requests: Vec<GgrsRequest<TestConfig>>) {
+        for request in requests {
+            if let GgrsRequest::SaveGameState { cell, frame } = request {
+                cell.save(frame, Some(()), Some(frame as u128));
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_local_input_does_not_advance_the_session() {
+        // Fill the queue so the next input cannot be stored.
+        let mut session = SyncTestSession::<TestConfig>::new(1, 8, 2, 127);
+        session.add_local_input(0, 0).unwrap();
+        let requests = session.advance_frame().unwrap();
+        fulfill(requests);
+        assert_eq!(session.current_frame(), 1);
+
+        session.add_local_input(0, 1).unwrap();
+        // The queue preflight rejects before any checksum or rollback work.
+        let result = session.advance_frame();
+        let Err(error) = result else {
+            panic!("an unstored local input must not silently advance");
+        };
+        assert!(matches!(error, GgrsError::InvalidRequest { .. }));
+        assert_eq!(session.current_frame(), 1);
+        assert_eq!(session.local_inputs.len(), 1);
+
+        // A configuration that fits the queue continues storing every input.
+        let delay = 124;
+        let check_distance = 2;
+        let mut session = SyncTestSession::<TestConfig>::new(1, 128, check_distance, delay);
+        for frame in 0..40 {
+            session.add_local_input(0, frame as u8).unwrap();
+            fulfill(session.advance_frame().unwrap());
+            assert_eq!(
+                session.sync_layer.last_added_frame(0),
+                frame + delay as i32,
+                "frame {frame} must be stored, not dropped"
+            );
+        }
+    }
+
+    #[test]
+    fn advance_at_frame_limit_errors_before_preflight() {
+        let mut session = SyncTestSession::<TestConfig>::new(1, 8, 0, 0);
+        session
+            .sync_layer
+            .set_current_frame_for_test(Frame::MAX - 1);
+        session.add_local_input(0, 1).unwrap();
+        let error = match session.advance_frame() {
+            Ok(_) => panic!("no input was stored for the resumed frame"),
+            Err(error) => error,
+        };
+        match error {
+            GgrsError::InvalidRequest { info } => {
+                // The terminal-frame guard must not reject Frame::MAX - 1.
+                assert!(info.contains("queue"), "unexpected error: {info}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        session.sync_layer.set_current_frame_for_test(Frame::MAX);
+        session.add_local_input(0, 2).unwrap();
+        let error = match session.advance_frame() {
+            Ok(_) => panic!("advancing past the frame limit must fail"),
+            Err(error) => error,
+        };
+        match error {
+            GgrsError::InvalidRequest { info } => {
+                assert!(info.contains("maximum frame"), "unexpected error: {info}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(session.current_frame(), Frame::MAX);
+        assert_eq!(session.local_inputs.len(), 1);
+    }
+
+    #[test]
+    fn missing_input_returns_before_checksum_mismatch() {
+        let mut session = SyncTestSession::<TestConfig>::new(1, 8, 2, 0);
+        for frame in 0..10 {
+            session.add_local_input(0, frame as u8).unwrap();
+            fulfill(session.advance_frame().unwrap());
+        }
+        assert_eq!(session.current_frame(), 10);
+
+        // Corrupt a checksum in the current check window so the next checksum
+        // comparison would fail if it ran.
+        let frame = (session.current_frame() - session.check_distance as Frame).max(0);
+        let previous = session.checksum_history.insert(frame, Some(999_999));
+        assert!(previous.is_some(), "frame {frame} should be in history");
+
+        // Missing input must be reported before comparing checksums or
+        // simulating rollback requests.
+        let result = session.advance_frame();
+        assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+        assert_eq!(
+            session.checksum_history.get(&frame),
+            Some(&Some(999_999)),
+            "the rejected call must not touch checksum history"
+        );
+
+        // Adding the missing input exposes the corrupted checksum as before.
+        session.add_local_input(0, 10).unwrap();
+        let result = session.advance_frame();
+        assert!(matches!(result, Err(GgrsError::MismatchedChecksum { .. })));
     }
 }

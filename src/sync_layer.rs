@@ -197,8 +197,16 @@ impl<T: Config> SyncLayer<T> {
         self.current_frame
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_current_frame_for_test(&mut self, frame: Frame) {
+        self.current_frame = frame;
+    }
+
     pub(crate) fn advance_frame(&mut self) {
-        self.current_frame += 1;
+        // Saturating here keeps a very long-running session from wrapping the
+        // frame counter into negative values; callers should end the match
+        // long before i32::MAX.
+        self.current_frame = self.current_frame.saturating_add(1);
     }
 
     pub(crate) fn save_current_state(&mut self) -> GgrsRequest<T> {
@@ -210,13 +218,25 @@ impl<T: Config> SyncLayer<T> {
         }
     }
 
-    pub(crate) fn set_frame_delay(
-        &mut self,
+    pub(crate) fn can_set_frame_delay(&self, player_handle: PlayerHandle, delay: usize) -> bool {
+        assert!(player_handle < self.num_players as PlayerHandle);
+        self.input_queues[player_handle].can_set_frame_delay(delay)
+    }
+
+    /// Number of gap-fill inputs a delay change would commit, or `None` if it
+    /// cannot be represented.
+    pub(crate) fn frame_delay_increase(
+        &self,
         player_handle: PlayerHandle,
         delay: usize,
-    ) -> Vec<PlayerInput<T::Input>> {
+    ) -> Option<usize> {
         assert!(player_handle < self.num_players as PlayerHandle);
-        self.input_queues[player_handle].set_frame_delay(delay)
+        self.input_queues[player_handle].frame_delay_increase(delay)
+    }
+
+    pub(crate) fn set_frame_delay(&mut self, player_handle: PlayerHandle, delay: usize) {
+        assert!(player_handle < self.num_players as PlayerHandle);
+        self.input_queues[player_handle].set_frame_delay(delay);
     }
 
     pub(crate) fn reset_prediction(&mut self) {
@@ -261,9 +281,41 @@ impl<T: Config> SyncLayer<T> {
         player_handle: PlayerHandle,
         input: PlayerInput<T::Input>,
     ) -> Frame {
+        self.add_local_input_with_fills(player_handle, input).0
+    }
+
+    /// Returns true if the local input queue for `player_handle` would store the input
+    /// instead of rejecting it.
+    pub(crate) fn can_store_local_input(
+        &self,
+        player_handle: PlayerHandle,
+        input: PlayerInput<T::Input>,
+    ) -> bool {
+        assert!(player_handle < self.num_players as PlayerHandle);
+        self.input_queues[player_handle].can_store_input(input.frame)
+    }
+
+    /// Returns true if the local input queue for `player_handle` would store or
+    /// intentionally consume the input instead of rejecting it.
+    pub(crate) fn can_commit_local_input(
+        &self,
+        player_handle: PlayerHandle,
+        input: PlayerInput<T::Input>,
+    ) -> bool {
+        assert!(player_handle < self.num_players as PlayerHandle);
+        self.input_queues[player_handle].can_commit_input(input.frame)
+    }
+
+    /// Adds a local input and returns the frame it landed on along with any delay-gap fill
+    /// inputs that were committed ahead of it.
+    pub(crate) fn add_local_input_with_fills(
+        &mut self,
+        player_handle: PlayerHandle,
+        input: PlayerInput<T::Input>,
+    ) -> (Frame, Vec<PlayerInput<T::Input>>) {
         // The input provided should match the current frame, we account for input delay later
         assert_eq!(input.frame, self.current_frame);
-        self.input_queues[player_handle].add_input(input)
+        self.input_queues[player_handle].add_input_with_fills(input)
     }
 
     /// Adds remote input to the corresponding input queue.
@@ -272,8 +324,13 @@ impl<T: Config> SyncLayer<T> {
         &mut self,
         player_handle: PlayerHandle,
         input: PlayerInput<T::Input>,
-    ) {
-        self.input_queues[player_handle].add_input(input);
+    ) -> Frame {
+        self.input_queues[player_handle].add_input(input)
+    }
+
+    /// Returns the newest input actually stored for a player.
+    pub(crate) fn last_added_frame(&self, player_handle: PlayerHandle) -> Frame {
+        self.input_queues[player_handle].last_added_frame()
     }
 
     /// Returns inputs for all players for the current frame of the sync layer. If there are none for a specific player, return predictions.
@@ -475,6 +532,19 @@ mod sync_layer_tests {
     // SyncLayer tests
 
     #[test]
+    fn test_rejected_remote_input_returns_null_frame() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        assert_eq!(
+            sync_layer.add_remote_input(0, PlayerInput::new(0, TestInput { inp: 1 })),
+            0
+        );
+        assert_eq!(
+            sync_layer.add_remote_input(0, PlayerInput::new(1000, TestInput { inp: 2 })),
+            NULL_FRAME
+        );
+    }
+
+    #[test]
     fn test_different_delays() {
         let mut sync_layer = SyncLayer::<TestConfig>::new(2, 8);
         let p1_delay = 2;
@@ -509,6 +579,14 @@ mod sync_layer_tests {
 
     fn make_connect_status(n: usize) -> Vec<ConnectionStatus> {
         vec![ConnectionStatus::default(); n]
+    }
+
+    #[test]
+    fn test_advance_frame_saturates_at_frame_limit() {
+        let mut sync_layer = SyncLayer::<TestConfig>::new(1, 8);
+        sync_layer.current_frame = Frame::MAX;
+        sync_layer.advance_frame();
+        assert_eq!(sync_layer.current_frame(), Frame::MAX);
     }
 
     #[test]

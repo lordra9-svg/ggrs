@@ -374,6 +374,90 @@ fn test_desync_detection_with_sparse_saving_no_panic() -> Result<(), GgrsError> 
 
 #[test]
 #[serial]
+fn test_max_prediction_beyond_frame_limit_is_rejected() {
+    let socket = UdpNonBlockingSocket::bind_to_port(7783).unwrap();
+    let result = SessionBuilder::<StubConfig>::new()
+        .with_max_prediction_window(i32::MAX as usize + 1)
+        .add_player(PlayerType::Local, 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8884)), 1)
+        .unwrap()
+        .start_p2p_session(socket);
+    assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+}
+
+#[test]
+#[serial]
+fn test_lockstep_input_delay_reserves_extra_queue_slot() {
+    // Lockstep confirmation lags one extra tick: delay 125 fits, delay 126 does not.
+    let socket = UdpNonBlockingSocket::bind_to_port(7787).unwrap();
+    let result = SessionBuilder::<StubConfig>::new()
+        .with_max_prediction_window(0)
+        .with_input_delay(126)
+        .add_player(PlayerType::Local, 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8888)), 1)
+        .unwrap()
+        .start_p2p_session(socket);
+    assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+
+    let socket = UdpNonBlockingSocket::bind_to_port(7788).unwrap();
+    assert!(SessionBuilder::<StubConfig>::new()
+        .with_max_prediction_window(0)
+        .with_input_delay(125)
+        .add_player(PlayerType::Local, 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8889)), 1)
+        .unwrap()
+        .start_p2p_session(socket)
+        .is_ok());
+
+    let (mut sess1, _sess2) = stubs::make_lockstep_sessions(7789, 8890, 0);
+    assert!(matches!(
+        sess1.set_input_delay(0, 126),
+        Err(GgrsError::InvalidRequest { .. })
+    ));
+    assert!(sess1.set_input_delay(0, 125).is_ok());
+}
+
+#[test]
+#[serial]
+fn test_input_delay_plus_prediction_window_beyond_queue_is_rejected() {
+    // Default prediction window is 8: delay 118 + 8 = 126 fits, delay 119 + 8 = 127 does not.
+    let socket = UdpNonBlockingSocket::bind_to_port(7784).unwrap();
+    let result = SessionBuilder::<StubConfig>::new()
+        .with_input_delay(119)
+        .add_player(PlayerType::Local, 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8885)), 1)
+        .unwrap()
+        .start_p2p_session(socket);
+    assert!(matches!(result, Err(GgrsError::InvalidRequest { .. })));
+
+    let socket = UdpNonBlockingSocket::bind_to_port(7785).unwrap();
+    assert!(SessionBuilder::<StubConfig>::new()
+        .with_input_delay(118)
+        .add_player(PlayerType::Local, 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8886)), 1)
+        .unwrap()
+        .start_p2p_session(socket)
+        .is_ok());
+}
+
+#[test]
+#[serial]
+fn test_set_input_delay_within_prediction_window_bound() {
+    let (mut sess1, _sess2) = stubs::make_p2p_sessions(7786, 8887);
+    assert!(matches!(
+        sess1.set_input_delay(0, 119),
+        Err(GgrsError::InvalidRequest { .. })
+    ));
+    assert!(sess1.set_input_delay(0, 118).is_ok());
+}
+
+#[test]
+#[serial]
 fn test_input_delay_beyond_queue_is_rejected() {
     let socket = UdpNonBlockingSocket::bind_to_port(7780).unwrap();
     let error = match SessionBuilder::<StubConfig>::new()
@@ -398,6 +482,93 @@ fn test_set_input_delay_beyond_queue_is_rejected() {
         .set_input_delay(0, usize::MAX)
         .expect_err("oversized input delay must be rejected");
     assert!(matches!(error, GgrsError::InvalidRequest { .. }));
+}
+
+#[test]
+#[serial]
+fn test_confirmed_frame_after_all_remotes_disconnect() {
+    let socket = UdpNonBlockingSocket::bind_to_port(7782).unwrap();
+    let mut session = SessionBuilder::<StubConfig>::new()
+        .add_player(PlayerType::Remote(stubs::localhost(8882)), 0)
+        .unwrap()
+        .add_player(PlayerType::Remote(stubs::localhost(8883)), 1)
+        .unwrap()
+        .start_p2p_session(socket)
+        .unwrap();
+
+    session.disconnect_player(0).unwrap();
+    session.disconnect_player(1).unwrap();
+
+    assert_eq!(session.confirmed_frame(), ggrs::NULL_FRAME);
+}
+
+#[test]
+#[serial]
+fn test_high_startup_input_delay_syncs_without_pending_exhaustion() -> Result<(), GgrsError> {
+    let addr1 = stubs::localhost(7795);
+    let addr2 = stubs::localhost(7796);
+
+    let mut sess1 = SessionBuilder::<StubConfig>::new()
+        .with_input_delay(118)
+        .add_player(PlayerType::Local, 0)?
+        .add_player(PlayerType::Remote(addr2), 1)?
+        .start_p2p_session(UdpNonBlockingSocket::bind_to_port(7795).unwrap())?;
+    let mut sess2 = SessionBuilder::<StubConfig>::new()
+        .with_input_delay(118)
+        .add_player(PlayerType::Remote(addr1), 0)?
+        .add_player(PlayerType::Local, 1)?
+        .start_p2p_session(UdpNonBlockingSocket::bind_to_port(7796).unwrap())?;
+    stubs::sync_p2p_sessions(&mut sess1, &mut sess2);
+
+    let mut stub1 = stubs::GameStub::new();
+    let mut stub2 = stubs::GameStub::new();
+    let delay: i32 = 118;
+    let total_frames = 140;
+    for i in 0..total_frames {
+        let input0 = (i as u32) * 2 + 1;
+        let input1 = (i as u32) * 2 + 2;
+        sess1.add_local_input(0, StubInput { inp: input0 })?;
+        sess2.add_local_input(1, StubInput { inp: input1 })?;
+        let requests1 = sess1.advance_frame()?;
+        let requests2 = sess2.advance_frame()?;
+        assert!(
+            !sess1
+                .events()
+                .any(|event| matches!(event, GgrsEvent::Disconnected { .. })),
+            "session 1 disconnected a peer while draining startup inputs"
+        );
+        assert!(
+            !sess2
+                .events()
+                .any(|event| matches!(event, GgrsEvent::Disconnected { .. })),
+            "session 2 disconnected a peer while draining startup inputs"
+        );
+        let frame = stub1.gs.frame;
+        if frame >= delay {
+            let submitted_index = (frame - delay) as usize;
+            let expected0 = (submitted_index as u32) * 2 + 1;
+            let expected1 = (submitted_index as u32) * 2 + 2;
+            for (label, requests) in [("session 1", &requests1), ("session 2", &requests2)] {
+                let Some(GgrsRequest::AdvanceFrame { inputs }) = requests
+                    .iter()
+                    .find(|request| matches!(request, GgrsRequest::AdvanceFrame { .. }))
+                else {
+                    panic!("{label} did not advance frame {frame}");
+                };
+                assert_eq!(inputs[0].0.inp, expected0, "{label} frame {frame} p0");
+                assert_eq!(inputs[1].0.inp, expected1, "{label} frame {frame} p1");
+            }
+        }
+        stub1.handle_requests(requests1);
+        stub2.handle_requests(requests2);
+    }
+
+    assert_eq!(stub1.gs.frame, total_frames);
+    assert_eq!(stub2.gs.frame, total_frames);
+    assert_eq!(stub1.gs.state, stub2.gs.state);
+    let expected_state = delay * 2 - (total_frames - delay);
+    assert_eq!(stub1.gs.state, expected_state);
+    Ok(())
 }
 
 #[test]
@@ -558,6 +729,59 @@ fn test_input_delay_change_with_multiple_local_players() -> Result<(), GgrsError
     );
     assert_eq!(stub1.gs.frame, stub2.gs.frame);
     assert_eq!(stub1.gs.state, stub2.gs.state);
+
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn test_delay_increase_then_decrease_does_not_desync() -> Result<(), GgrsError> {
+    // Increasing the input delay and then decreasing it again before the next
+    // input used to send gap-fill frames to peers that the local input queue
+    // never committed, so the peer rejected the next real inputs and diverged.
+    let (mut sess1, mut sess2) = stubs::make_p2p_sessions(7791, 7792);
+    stubs::sync_p2p_sessions(&mut sess1, &mut sess2);
+
+    let mut stub1 = stubs::GameStub::new();
+    let mut stub2 = stubs::GameStub::new();
+
+    for i in 0..5u32 {
+        sess1.poll_remote_clients();
+        sess2.poll_remote_clients();
+        sess1.add_local_input(0, StubInput { inp: i }).unwrap();
+        sess2.add_local_input(1, StubInput { inp: i }).unwrap();
+        stub1.handle_requests(sess1.advance_frame().unwrap());
+        stub2.handle_requests(sess2.advance_frame().unwrap());
+    }
+
+    // Increase then decrease the delay before the next input.
+    sess1.set_input_delay(0, 4).unwrap();
+    sess1.set_input_delay(0, 0).unwrap();
+
+    for i in 5..20u32 {
+        sess1.poll_remote_clients();
+        sess2.poll_remote_clients();
+        sess1.add_local_input(0, StubInput { inp: i }).unwrap();
+        sess2.add_local_input(1, StubInput { inp: i }).unwrap();
+        stub1.handle_requests(sess1.advance_frame().unwrap());
+        stub2.handle_requests(sess2.advance_frame().unwrap());
+    }
+
+    // Follow with steady inputs so the divergence accumulates deterministically.
+    for _ in 0..20u32 {
+        sess1.poll_remote_clients();
+        sess2.poll_remote_clients();
+        sess1.add_local_input(0, StubInput { inp: 0 }).unwrap();
+        sess2.add_local_input(1, StubInput { inp: 0 }).unwrap();
+        stub1.handle_requests(sess1.advance_frame().unwrap());
+        stub2.handle_requests(sess2.advance_frame().unwrap());
+    }
+
+    assert_eq!(stub1.gs.frame, stub2.gs.frame);
+    assert_eq!(
+        stub1.gs.state, stub2.gs.state,
+        "inputs diverged after delay change"
+    );
 
     Ok(())
 }
