@@ -1538,6 +1538,7 @@ mod protocol_tests {
             state
         };
         let mut valid_input_cases = 0;
+        let mut malformed_input_cases = 0;
         for case in 0..2000 {
             let mut protocol = running_protocol(vec![0], 1);
             let bytes: Vec<u8> = (0..(next() % 32)).map(|_| next() as u8).collect();
@@ -1565,11 +1566,14 @@ mod protocol_tests {
                         );
                         reference
                     };
-                    let valid = next() % 2 == 0;
+                    // The lowest bit of the generator alternates on every call,
+                    // so draw the payload kind from the case group instead.
+                    let valid = (case / 8) % 2 == 0;
                     let payload = if valid {
                         valid_input_frame = Some(start_frame);
                         encode(&reference, [test_input(next() as u8)].iter())
                     } else {
+                        malformed_input_cases += 1;
                         bytes
                     };
                     MessageBody::Input(Input {
@@ -1617,6 +1621,7 @@ mod protocol_tests {
             }
         }
         assert!(valid_input_cases > 0);
+        assert!(malformed_input_cases > 0);
     }
 
     #[test]
