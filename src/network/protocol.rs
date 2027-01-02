@@ -122,15 +122,17 @@ impl InputBytes {
             let start = p * size;
             let end = start + size;
             let player_byte_slice = &self.bytes[start..end];
-            // Preserve bincode's fixed-int wire format and bound decoding to
-            // the player byte slice so a hostile length prefix cannot force a
-            // large allocation inside a custom Input deserializer. Require the
-            // input to consume the entire slice: otherwise a peer can pad a
-            // small input with trailing bytes that would be retained as a
-            // decode reference for later delta-encoded packets.
+            // Preserve bincode's fixed-int wire format and require the input
+            // to consume the entire player byte slice: otherwise a peer can
+            // pad a small input with trailing bytes that would be retained as
+            // a decode reference for later delta-encoded packets.
+            //
+            // Note that bincode 1.3 ignores `with_limit` when deserializing
+            // from a slice, so the slice itself is the only bound. Custom
+            // `Input` deserializers must enforce their own allocation bounds
+            // on untrusted length prefixes.
             let decoder = bincode::DefaultOptions::new()
                 .with_fixint_encoding()
-                .with_limit(player_byte_slice.len() as u64)
                 .reject_trailing_bytes();
             let input: T::Input = decoder
                 .deserialize(player_byte_slice)
@@ -1174,7 +1176,8 @@ mod protocol_tests {
     }
 
     /// A Copy input with a deliberately fallible, allocating deserializer, used
-    /// to verify that per-player decoding is bounded.
+    /// to verify that a truncated player slice with a hostile length prefix is
+    /// rejected.
     #[derive(Copy, Clone, PartialEq, Default)]
     struct AllocInput(u8);
 
@@ -1363,7 +1366,7 @@ mod protocol_tests {
     }
 
     #[test]
-    fn per_player_input_decode_is_bounded() {
+    fn per_player_input_decode_rejects_hostile_length_prefix() {
         let input = InputBytes {
             frame: 0,
             // A Vec length prefix of u64::MAX with no payload.

@@ -47,7 +47,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: a remote input rejected by the input queue no longer advances the peer connection status past data that was never stored
 - fix: an input rejected by the input queue for lack of space keeps its frame retryable instead of advancing the sequential marker and dropping the retried frame
 - fix: `confirmed_frame()` is capped at the session's current frame, so a peer-claimed future frame cannot skip un-simulated game state
-- fix: per-player input decoding is limited to the player byte slice, so a hostile length prefix cannot force a large allocation in a custom `Input` deserializer
+- fix: padded per-player input slices are rejected instead of being retained as decode references; custom `Input` deserializers must enforce their own allocation bounds because bincode ignores byte limits when decoding from a slice
 - fix: input compression uses a u32 length prefix, preventing silent truncation of large serialized inputs
 - fix: desync-detection interval and checksum-history arithmetic saturate instead of overflowing on extreme intervals or frame counters
 - fix: `confirmed_frame()` only confirms input frames that are actually stored in each player queue, so peer-claimed status cannot trigger missing-input panics
