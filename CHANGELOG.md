@@ -40,7 +40,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: peer-claimed connection frames no longer overflow input-sequence, disconnect, or outgoing-frame arithmetic; mismatched inputs are ignored with a warning
 - fix: input packets that jump more than the bounded pending-output window ahead of the last received frame are discarded instead of pushing frame counters into the future
 - fix: time-sync averaging uses i64 sums so extreme peer RTT samples cannot overflow the frame-advantage average
-- fix: `confirmed_frame()` returns `NULL_FRAME` instead of panicking when every registered remote player is disconnected
+- fix: `confirmed_frame()` returns `NULL_FRAME` instead of panicking when no players remain connected, such as in an all-remote session whose players have all disconnected
 - fix: spectator `frames_behind_host()` saturates and out-of-order spectator inputs are ignored instead of asserting
 - fix: input packets that expand to more than the bounded pending-output window are discarded before processing
 - fix: RLE input streams are validated against a decoded-size limit before `bitfield_rle::decode`, preventing truncated-varint panics and attacker-chosen allocations
@@ -75,7 +75,7 @@ In this document, all notable changes are listed, including bug fixes, breaking 
 - fix: `set_input_delay` rejects a delay increase whose next real input frame would overflow the frame limit, not only when the last fill frame fits
 - fix: repaired late-spectator history entries keep their frame number, so all-blank frames stream with continuous frame numbering instead of panicking
 - fix: multiple player disconnects before one advance now roll back to the earliest disconnect frame, so all affected frames are resimulated with the corrected disconnect statuses
-- fix: input packets reporting a connection-status frame below `NULL_FRAME` are discarded before any acknowledgement or status update, so an invalid cutoff cannot collide with the session's no-rollback marker
+- fix: input packets that do not request a disconnect and report a connection-status frame below `NULL_FRAME` are discarded before any acknowledgement or status update, so an invalid cutoff cannot collide with the session's no-rollback marker
 - fix: while a disconnect rollback is pending, checksum reports and comparisons for states after the rollback frame are suppressed without advancing the send cursor, so stale pre-rollback checksums are not sent with the new disconnect digest
 - fix: rollbacks discard local checksum history and queued outgoing checksum reports for states after the loaded frame, then send replacement checksums once corrected saves complete while retaining received reports for validation
 - fix: lockstep sessions reject a peer-reported historical disconnect that would require rollback with `InvalidRequest` instead of advancing with a divergent simulation
