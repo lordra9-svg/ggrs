@@ -23,7 +23,7 @@ use super::network_stats::NetworkStats;
 
 const NUM_SYNC_PACKETS: u32 = 5;
 const UDP_SHUTDOWN_TIMER: u64 = 5000;
-const PENDING_OUTPUT_SIZE: usize = 128;
+pub(crate) const PENDING_OUTPUT_SIZE: usize = 128;
 /// How often to re-send handshake packets while waiting for the remote to respond.
 /// Only active during the synchronization phase (typically < 1 second).
 const SYNC_RETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -647,19 +647,45 @@ impl<T: Config> UdpProtocol<T> {
             })
             .expect("input serialization failed");
             let max_encoded_bytes = (RECV_BUFFER_SIZE as u64).saturating_sub(overhead);
-            let mut count = selected_count;
-            let (selected_count, encoded) = loop {
-                // RLE encoding of a shorter prefix is not necessarily a prefix
-                // of the longer encoding, so re-encode each candidate.
-                let encoded = encode(
+            let encode_prefix = |count: usize| {
+                encode(
                     &self.last_acked_input.bytes,
                     self.pending_output.iter().take(count).map(|gi| &gi.bytes),
-                );
-                if count == 1 || encoded.len() as u64 <= max_encoded_bytes {
-                    break (count, encoded);
-                }
-                count -= 1;
+                )
             };
+            // RLE encoding of a shorter prefix is not necessarily a prefix of
+            // the longer encoding, so each candidate has to be re-encoded.
+            // Try the largest prefix first; if it exceeds the receive buffer,
+            // binary-search for the largest candidate that fits instead of
+            // dropping one input at a time. Encoded size need not grow strictly
+            // with the count, so picking a slightly shorter prefix is safe:
+            // the remaining inputs stay pending.
+            let full_encoded = encode_prefix(selected_count);
+            let (selected_count, encoded) =
+                if selected_count == 1 || full_encoded.len() as u64 <= max_encoded_bytes {
+                    (selected_count, full_encoded)
+                } else {
+                    let mut low = 1usize;
+                    let mut high = selected_count - 1;
+                    let mut best: Option<(usize, Vec<u8>)> = None;
+                    while low <= high {
+                        let mid = low + (high - low) / 2;
+                        let candidate = encode_prefix(mid);
+                        if candidate.len() as u64 <= max_encoded_bytes {
+                            best = Some((mid, candidate));
+                            low = mid + 1;
+                        } else if mid == 1 {
+                            // Always send at least one input, even when it alone
+                            // exceeds the budget, so custom sockets with larger
+                            // datagrams keep working.
+                            best = Some((1, candidate));
+                            break;
+                        } else {
+                            high = mid - 1;
+                        }
+                    }
+                    best.expect("binary search encodes at least one candidate")
+                };
             body.bytes = encoded;
             let selected_bytes = prefix_decoded_bytes[selected_count - 1];
             trace!(
